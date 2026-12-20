@@ -94,7 +94,10 @@ jobs:
             echo "FAIL: no .so files found in $APK" >&2
             exit 1
           fi
-          "$NM" -D --defined-only "$TMP/lib/arm64-v8a/libpm3android.so" | grep -q ' JNI_OnLoad$' || {
+          # Capture output before grep -q so SIGPIPE under `set -o pipefail` cannot
+          # cause a false failure when llvm-nm writes past the matched line.
+          NM_OUT="$("$NM" -D --defined-only "$TMP/lib/arm64-v8a/libpm3android.so")"
+          grep -q ' JNI_OnLoad$' <<< "$NM_OUT" || {
             echo "FAIL: JNI_OnLoad not exported in libpm3android.so" >&2
             exit 1
           }
