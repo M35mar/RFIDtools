@@ -16,7 +16,12 @@ interface IsoDepTransport {
 }
 
 /** A DESFire status word the caller may want to inspect. */
-class DesfireException(val status: Int, message: String) : Exception(message) {
+class DesfireException(
+    val status: Int,
+    message: String,
+    override val errorCode: com.farmacia.pm3android.nfc.NfcErrorCode? = null,
+    override val errorArgs: List<Any> = emptyList(),
+) : Exception(message), com.farmacia.pm3android.nfc.CodedNfcError {
 
     val statusByte: Int get() = status and 0xFF
 }

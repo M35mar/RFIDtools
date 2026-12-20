@@ -9,6 +9,7 @@
 
 package com.farmacia.pm3android.nfc.inspect
 
+import com.farmacia.pm3android.nfc.NfcErrorCode
 import java.security.SecureRandom
 
 /** A tag that accepts raw protocol frames, implemented by NfcA on Android. */
@@ -17,7 +18,11 @@ interface RawTagTransport {
 }
 
 /** The card refused the key or the secure session did not verify. */
-class PlusAuthException(message: String) : Exception(message)
+class PlusAuthException(
+    message: String,
+    override val errorCode: com.farmacia.pm3android.nfc.NfcErrorCode? = null,
+    override val errorArgs: List<Any> = emptyList(),
+) : Exception(message), com.farmacia.pm3android.nfc.CodedNfcError
 
 class PlusSession internal constructor(
     private val kenc: ByteArray,
@@ -123,7 +128,12 @@ class PlusSession internal constructor(
             val encryptedRndB = payload(first, 16)
             val rndB = DesfireCrypto.aesDecryptCbc(key, ZERO, encryptedRndB)
             val rndA = randomSource()
-            if (rndA.size != 16) throw PlusAuthException("MIFARE Plus: RndA di lunghezza errata")
+            if (rndA.size != 16) {
+                throw PlusAuthException(
+                    "MIFARE Plus: invalid RndA length",
+                    errorCode = NfcErrorCode.PLUS_RNDA_LENGTH,
+                )
+            }
 
             val second = transport.transceive(
                 byteArrayOf(AUTH_SECOND.toByte()) +
@@ -137,7 +147,10 @@ class PlusSession internal constructor(
             val ti = raw.copyOfRange(0, 4)
             val rndAPrime = raw.copyOfRange(4, 20)
             if (!rndAPrime.contentEquals(DesfireCrypto.rotateLeft(rndA))) {
-                throw PlusAuthException("MIFARE Plus: il tag non ha confermato la chiave")
+                throw PlusAuthException(
+                    "MIFARE Plus: tag did not confirm key",
+                    errorCode = NfcErrorCode.PLUS_TAG_NO_CONFIRM,
+                )
             }
 
             return PlusSession(
@@ -174,15 +187,21 @@ class PlusSession internal constructor(
         private fun payload(response: ByteArray, expected: Int): ByteArray {
             if (response.isEmpty() || (response[0].toInt() and 0xFF) != 0x90) {
                 val code = if (response.isEmpty()) -1 else response[0].toInt() and 0xFF
-                throw PlusAuthException("MIFARE Plus: risposta 0x%02X".format(code))
+                val hex = "0x%02X".format(code and 0xFF)
+                throw PlusAuthException(
+                    "MIFARE Plus: status $hex",
+                    errorCode = NfcErrorCode.PLUS_STATUS_ERROR,
+                    errorArgs = listOf(hex),
+                )
             }
             val body = response.copyOfRange(1, response.size)
-            return when {
-                body.size == expected -> body
-                body.size == expected + 2 -> body.copyOf(expected)
-                body.size > expected -> body.copyOf(expected)
+            return when (body.size) {
+                expected -> body
+                expected + 2 -> body.copyOf(expected)
                 else -> throw PlusAuthException(
-                    "MIFARE Plus: risposta di ${body.size} byte, attesi $expected",
+                    "MIFARE Plus: ${body.size}-byte response, expected $expected",
+                    errorCode = NfcErrorCode.PLUS_FRAME_SIZE,
+                    errorArgs = listOf(body.size, expected),
                 )
             }
         }

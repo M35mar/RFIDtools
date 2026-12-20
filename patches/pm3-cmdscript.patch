@@ -15,29 +15,31 @@ diff --git a/client/src/proxmark3.c b/client/src/proxmark3.c
 index 7e76b94..724fc76 100644
 --- a/client/src/proxmark3.c
 +++ b/client/src/proxmark3.c
-@@ -458,6 +458,50 @@ static bool pop_cmdscriptfile(void) {
+@@ -458,6 +458,53 @@ static bool pop_cmdscriptfile(void) {
          return true;
  }
  
 +// A libpm3 caller issues one command per call and never enters main_loop, so
 +// the .cmd queue pushed by "script run" has to be drained here.
 +int pm3_cmdscript_run_pending(void) {
-+    char buf[256] = {0};
++    char *buf = NULL;
++    size_t cap = 0;
 +    int ret = PM3_SUCCESS;
 +
 +    while (current_cmdscriptfile()) {
 +        // Stop pressed: leave the rest of the script queued but unrun.
-+        if (g_user_interrupt) {
++        if (pm3_user_interrupt_get()) {
 +            break;
 +        }
-+        if (fgets(buf, sizeof(buf), current_cmdscriptfile()) == NULL) {
++        ssize_t nread = getline(&buf, &cap, current_cmdscriptfile());
++        if (nread < 0) {
 +            if (!pop_cmdscriptfile()) {
 +                break;
 +            }
 +            continue;
 +        }
 +
-+        str_cleanrn(buf, sizeof(buf));
++        str_cleanrn(buf, (size_t)nread + 1);
 +        char *line = buf;
 +        while (*line != '\0' && isspace((unsigned char)*line)) {
 +            line++;
@@ -57,6 +59,7 @@ index 7e76b94..724fc76 100644
 +        }
 +    }
 +
++    free(buf);
 +    while (current_cmdscriptfile()) {
 +        pop_cmdscriptfile();
 +    }

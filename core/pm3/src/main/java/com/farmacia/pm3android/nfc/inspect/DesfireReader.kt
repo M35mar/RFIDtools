@@ -66,7 +66,7 @@ object DesfireReader {
             return application.withFiles(application.files, newLocked = true)
         }
 
-        val session = try {
+        var session: DesfireSession? = try {
             DesfireSession.authenticate(client, keyNo, key)
         } catch (error: Throwable) {
             if (abort(error)) throw error
@@ -76,11 +76,21 @@ object DesfireReader {
         var refused = false
         val files = application.files?.map { file ->
             val mode = commMode(file.communication) ?: return@map file
-            try {
-                file.withData(readFile(client, session, file, mode))
+            val activeSession = session ?: try {
+                // Re-authenticate after a previous file error so the CMAC IV
+                // and card auth state are back in sync before reading the next file.
+                DesfireSession.authenticate(client, keyNo, key).also { session = it }
             } catch (error: Throwable) {
                 if (abort(error)) throw error
                 refused = true
+                return@map file
+            }
+            try {
+                file.withData(readFile(client, activeSession, file, mode))
+            } catch (error: Throwable) {
+                if (abort(error)) throw error
+                refused = true
+                session = null
                 file
             }
         }
@@ -159,7 +169,8 @@ object DesfireReader {
         if (count > MAX_RECORDS || size.toLong() * count > MAX_READ) {
             throw DesfireException(
                 0,
-                "DESFire: file a record fuori limite ($count record da $size byte)",
+                "DESFire: record file out of bounds ($count records x $size bytes)",
+                errorCode = com.farmacia.pm3android.nfc.NfcErrorCode.DESFIRE_RECORD_LIMIT,
             )
         }
 
@@ -172,7 +183,11 @@ object DesfireReader {
             val chunk = session.command(client, CMD_READ_RECORDS, request, mode)
             out.write(chunk)
             if (out.size() > MAX_READ) {
-                throw DesfireException(0, "DESFire: risposta a record oltre il limite")
+                throw DesfireException(
+                    0,
+                    "DESFire: record response exceeds limit",
+                    errorCode = com.farmacia.pm3android.nfc.NfcErrorCode.DESFIRE_RECORD_LIMIT,
+                )
             }
             if (chunk.size < take * size) break
             index += take

@@ -20,12 +20,14 @@ import com.farmacia.pm3android.nfc.inspect.Iso15693
 import com.farmacia.pm3android.nfc.inspect.NfcVTransport
 import com.farmacia.pm3android.nfc.inspect.OriginalityStatus
 import com.farmacia.pm3android.nfc.inspect.OriginalityVerifier
+import com.farmacia.pm3android.update.ApkInstaller
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -34,9 +36,20 @@ class AdvancedNfcFeaturesTest {
 
     @Test
     fun originalityVerifierValidatesRealNtag21xSignatureAndCatchesCloneUid() {
-        val uid = "047C666A924C80".hexToBytes()
-        val sig = ("5882B6B717840B8D6B2A7690A62C9C91" +
-            "E7423886C0FD0A9446200D4A279AC75D").hexToBytes()
+        // Genuine NXP NTAG21x (secp128r1) sample from Proxmark3 recover_pk.py:
+        val uid = "04E10CDA993C80".hexToBytes()
+        val sig = ("8B76052EE42F5567BEB53238B3E3F995" +
+            "0707C0DCC956B5C5EFCFDB709B2D82B3").hexToBytes()
+        val valid = OriginalityVerifier.verify(uid, sig)
+        assertEquals(OriginalityStatus.VALID, valid.status)
+        assertEquals("NXP NTAG21x", valid.keyName)
+
+        // Genuine NXP DESFire EV2 (secp224r1) sample:
+        val desUid = "042A41CAE45380".hexToBytes()
+        val desSig = ("B2769F8DDB575AEA2A680ADCA8FFED4FAB81A1E9908E2B82FE0FABB6" +
+            "97BBD9B23835C416970E75768F12902ACA491349E94E6589EAF4F508").hexToBytes()
+        val desValid = OriginalityVerifier.verify(desUid, desSig)
+        assertEquals(OriginalityStatus.VALID, desValid.status)
 
         // A signature that does not belong to this UID must be rejected (clone check).
         val clonedUid = "04112233445566".hexToBytes()
@@ -136,13 +149,21 @@ class AdvancedNfcFeaturesTest {
         assertEquals(4, pwd.size)
         assertEquals(2, pack.size)
 
-        // Fake NTAG215 (135 pages: CFG0=131, CFG1=132, PWD=133, PACK=134)
+        // Stateful fake NTAG215 (135 pages: CFG0=131, CFG1=132, PWD=133, PACK=134)
+        // that validates PWD_AUTH against stored PWD, returns stored PACK, and
+        // simulates Android swallowing the 4-bit ACK (empty response on 0xA2).
         val pages = Array(135) { ByteArray(4) }
         pages[131] = byteArrayOf(0x00, 0x00, 0x00, 0xFF.toByte()) // AUTH0 = 0xFF (disabled)
+        pages[133] = MFU_DEFAULT_PASSWORD.copyOf()
+        pages[134] = ByteArray(4)
         val fakeTransport = object : UltralightTransport {
             override fun transceive(command: ByteArray): ByteArray = when (command[0].toInt() and 0xFF) {
                 0x60 -> "0004040201001103".hexToBytes() // NTAG215 GET_VERSION
-                0x1B -> pack // PWD_AUTH returns PACK
+                0x1B -> {
+                    val sent = command.copyOfRange(1, 5)
+                    if (!sent.contentEquals(pages[133])) throw IOException("wrong password")
+                    pages[134].copyOf(2)
+                }
                 0x30 -> {
                     val p = command[1].toInt() and 0xFF
                     pages[p] + pages[(p + 1).coerceAtMost(134)] +
@@ -151,7 +172,7 @@ class AdvancedNfcFeaturesTest {
                 0xA2 -> {
                     val p = command[1].toInt() and 0xFF
                     pages[p] = command.copyOfRange(2, 6)
-                    byteArrayOf(0x0A)
+                    ByteArray(0) // Android NFC stack swallowing 4-bit ACK 0x0A
                 }
                 else -> byteArrayOf(0x0A)
             }
@@ -182,6 +203,127 @@ class AdvancedNfcFeaturesTest {
         )
         assertTrue(remRes.verified)
         assertEquals(0xFF, remRes.auth0Page)
+    }
+
+    @Test
+    fun type2PasswordToolAbortsBeforeCfg0WhenPwdWriteIsSilentlyDropped() {
+        val (pwd, pack) = Type2PasswordKeygen.deriveAmiiboStyle("04112233445566".hexToBytes())!!
+        val pages = Array(135) { ByteArray(4) }
+        pages[131] = byteArrayOf(0x00, 0x00, 0x00, 0xFF.toByte())
+        pages[133] = MFU_DEFAULT_PASSWORD.copyOf()
+        val writtenPages = mutableListOf<Int>()
+
+        val cloneTransport = object : UltralightTransport {
+            override fun transceive(command: ByteArray): ByteArray = when (command[0].toInt() and 0xFF) {
+                0x60 -> "0004040201001103".hexToBytes()
+                0x1B -> {
+                    val sent = command.copyOfRange(1, 5)
+                    if (!sent.contentEquals(pages[133])) throw IOException("wrong password")
+                    pages[134].copyOf(2)
+                }
+                0x30 -> {
+                    val p = command[1].toInt() and 0xFF
+                    pages[p] + pages[(p + 1).coerceAtMost(134)] +
+                        pages[(p + 2).coerceAtMost(134)] + pages[(p + 3).coerceAtMost(134)]
+                }
+                0xA2 -> {
+                    val p = command[1].toInt() and 0xFF
+                    writtenPages += p
+                    // Simulate a clone that acknowledges PWD write without storing it.
+                    if (p != 133) pages[p] = command.copyOfRange(2, 6)
+                    byteArrayOf(0x0A)
+                }
+                else -> byteArrayOf(0x0A)
+            }
+            override fun close() {}
+        }
+
+        var failed = false
+        try {
+            Type2PasswordTool(cloneTransport).apply(
+                uid = "04112233445566".hexToBytes(),
+                action = Type2PwdAction.SET_PROTECTION,
+                currentPassword = null,
+                newPassword = pwd,
+                newPack = pack,
+                protectReadAndWrite = true,
+                startPage = 4,
+            )
+        } catch (_: IOException) {
+            failed = true
+        }
+
+        assertTrue(failed)
+        // CFG0 (131) and CFG1 (132) must never be written when PWD_AUTH fails.
+        assertFalse(131 in writtenPages)
+        assertFalse(132 in writtenPages)
+        assertEquals(0xFF, pages[131][3].toInt() and 0xFF)
+    }
+
+    @Test
+    fun magicUidRollbackRestoresPagesAndFailsWhenReadBackMismatches() {
+        val before = "041122334455667788480000E1101200".hexToBytes()
+        val mem = before.copyOf()
+        // Simulate page 0 and page 1 altered before an RF failure on page 1.
+        mem[0] = 0xAA.toByte()
+        mem[4] = 0xBB.toByte()
+
+        val ok = MagicUidAndroid.rollbackPages(
+            transceive = { cmd ->
+                when (cmd[0].toInt() and 0xFF) {
+                    0xA2 -> {
+                        val page = cmd[1].toInt() and 0xFF
+                        cmd.copyOfRange(2, 6).copyInto(mem, page * 4)
+                        byteArrayOf(0x0A)
+                    }
+                    0x30 -> mem.copyOf(16)
+                    else -> ByteArray(0)
+                }
+            },
+            before = before,
+            written = 2,
+        )
+        assertTrue(ok)
+        assertArrayEquals(before, mem)
+
+        // If the card ignores rollback writes, read-back must report failure (false).
+        val stuckMem = before.copyOf().apply { this[4] = 0xCC.toByte() }
+        val failed = MagicUidAndroid.rollbackPages(
+            transceive = { cmd ->
+                when (cmd[0].toInt() and 0xFF) {
+                    0xA2 -> byteArrayOf(0x0A) // spurious ACK, does not restore
+                    0x30 -> stuckMem.copyOf(16)
+                    else -> ByteArray(0)
+                }
+            },
+            before = before,
+            written = 2,
+        )
+        assertFalse(failed)
+    }
+
+    @Test
+    fun ndefFormatVerifierParsesShortAndExtendedTlvs() {
+        val ndef = byteArrayOf(0xD1.toByte(), 0x01, 0x05, 0x54, 0x02, 0x65, 0x6E, 0x68, 0x69)
+        // NULL TLV + Lock Control TLV (0x01 len=3) + NDEF TLV (0x03) + Terminator (0xFE)
+        val mem = byteArrayOf(0x00, 0x01, 0x03, 0xA0.toByte(), 0x0C, 0x34, 0x03, ndef.size.toByte()) +
+            ndef + byteArrayOf(0xFE.toByte())
+        assertTrue(NdefFormatVerifier.containsNdefTlv(mem, ndef))
+        assertFalse(NdefFormatVerifier.containsNdefTlv(mem, ndef.copyOf().apply { this[0] = 0x00 }))
+
+        // Extended 3-byte length (0xFF hi lo)
+        val bigNdef = ByteArray(300) { (it and 0xFF).toByte() }
+        val bigMem = byteArrayOf(0x03, 0xFF.toByte(), 0x01, 0x2C) + bigNdef + byteArrayOf(0xFE.toByte())
+        assertTrue(NdefFormatVerifier.containsNdefTlv(bigMem, bigNdef))
+    }
+
+    @Test
+    fun apkInstallerRejectsEqualAndNonPositiveVersionCodes() {
+        assertTrue(ApkInstaller.isNewerVersionCode(25001L, 25000L))
+        assertFalse(ApkInstaller.isNewerVersionCode(25000L, 25000L))
+        assertFalse(ApkInstaller.isNewerVersionCode(24999L, 25000L))
+        assertFalse(ApkInstaller.isNewerVersionCode(0L, 25000L))
+        assertFalse(ApkInstaller.isNewerVersionCode(-1L, 25000L))
     }
 
     @Test
@@ -292,6 +434,75 @@ class AdvancedNfcFeaturesTest {
         )
         assertArrayEquals("DEADBEEF9000".hexToBytes(), customResp)
         assertTrue(HceRegistry.annotatePollingPayload("NFC-A", "6A02C80100".hexToBytes()).contains("Apple ECP"))
+
+        // 5. Case 2E extended Le (7 bytes) and malformed READ BINARY length -> 6700
+        assertArrayEquals("9000".hexToBytes(), emu.process("00A4000C02E103".hexToBytes()).bytes)
+        val ccExt = emu.process("00B0000000000F".hexToBytes()).bytes
+        assertEquals(17, ccExt.size)
+        assertArrayEquals("6700".hexToBytes(), emu.process("00B00000".hexToBytes()).bytes)
+        assertArrayEquals("6700".hexToBytes(), emu.process("00B000000102".hexToBytes()).bytes)
+    }
+
+    @Test
+    fun mfcKeyMapKeepsZeroKeyFromExplicitSourcesAndHonorsAbort() {
+        val zero = ByteArray(6)
+        val ff = ByteArray(6) { 0xFF.toByte() }
+        val kept = MfcKeyMap.flatten(listOf(zero, ff))
+        assertEquals(2, kept.size)
+        assertArrayEquals(zero, kept[0])
+
+        val filtered = MfcKeyMap.flatten(listOf(zero, ff), allowZeroKey = false)
+        assertEquals(1, filtered.size)
+        assertArrayEquals(ff, filtered[0])
+
+        var calls = 0
+        var stop = false
+        val map = MfcKeyMap.build(
+            sectorCount = 16,
+            keys = listOf(zero, ff),
+            authenticate = { _, _, _ ->
+                calls++
+                if (calls >= 2) stop = true
+                false
+            },
+            abort = { stop },
+        )
+        assertTrue(map.isEmpty())
+        assertTrue(calls <= 3)
+    }
+
+    @Test
+    fun iso15693DumperFetchesFreshRandomPerPwdIdAndRejectsBadPassword() {
+        // Android NfcV tag.id is LSB-first: byte 7 = 0xE0, byte 6 = 0x04 (NXP).
+        val uid = "88776655000104E0".hexToBytes()
+        var randomCalls = 0
+        val okTransport = object : NfcVTransport {
+            override fun transceive(command: ByteArray): ByteArray = when (command[1].toInt() and 0xFF) {
+                0xB2 -> {
+                    randomCalls++
+                    byteArrayOf(0x00, randomCalls.toByte(), 0x55)
+                }
+                0xB3 -> byteArrayOf(0x00)
+                else -> byteArrayOf(0x01)
+            }
+        }
+        Iso15693Dumper.presentPasswordIfProvided(okTransport, uid, "11223344".hexToBytes())
+        assertEquals(2, randomCalls)
+
+        val badTransport = object : NfcVTransport {
+            override fun transceive(command: ByteArray): ByteArray = when (command[1].toInt() and 0xFF) {
+                0xB2 -> byteArrayOf(0x00, 0x12, 0x34)
+                0xB3 -> byteArrayOf(0x01, 0x0F) // error flag set
+                else -> byteArrayOf(0x01)
+            }
+        }
+        var rejected = false
+        try {
+            Iso15693Dumper.presentPasswordIfProvided(badTransport, uid, "11223344".hexToBytes())
+        } catch (_: TagAuthException) {
+            rejected = true
+        }
+        assertTrue(rejected)
     }
 
     private fun writeValueBlock(dump: ByteArray, block: Int, value: Int) {

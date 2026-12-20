@@ -44,7 +44,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -75,11 +75,11 @@ import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(viewModel: Pm3ViewModel) {
-    val settings by viewModel.settings.collectAsState()
-    val connectionState by viewModel.connectionState.collectAsState()
-    val fileOpBusy by viewModel.fileOpBusy.collectAsState()
-    val resourcesInstalled by viewModel.resourcesInstalled.collectAsState()
-    val updateState by viewModel.updateState.collectAsState()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val fileOpBusy by viewModel.fileOpBusy.collectAsStateWithLifecycle()
+    val resourcesInstalled by viewModel.resourcesInstalled.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     var showLicense by remember { mutableStateOf(false) }

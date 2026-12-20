@@ -6,6 +6,7 @@
 
 package com.farmacia.pm3android.ui.nfc
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -73,6 +74,9 @@ fun MfuCounterScreen(
 
     var nfcEnabled by remember { mutableStateOf(session?.isEnabled == true) }
     val lifecycleOwner = LocalLifecycleOwner.current
+    BackHandler(enabled = true) {
+        if (!state.busy) onClose()
+    }
     DisposableEffect(lifecycleOwner, session) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {

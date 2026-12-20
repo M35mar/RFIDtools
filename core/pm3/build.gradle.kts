@@ -94,6 +94,8 @@ val localSdkPath: String? =
         ?.replace("\\", "/")
         ?.ifBlank { null }
 
+val generatedJniLibsDir = layout.buildDirectory.dir("generated/jniLibs")
+
 val buildPm3Native = tasks.register<Exec>("buildPm3Native") {
     description = "Builds libpm3android.so (Proxmark3 client + JNI glue)"
     group = "build"
@@ -109,9 +111,8 @@ val buildPm3Native = tasks.register<Exec>("buildPm3Native") {
         rootProject.file("patches/pm3-console.patch"),
         rootProject.file("patches/pm3-help-grab.patch"),
         rootProject.file("patches/pm3-cmdscript.patch"),
-        project.file("src/main/lua-extra"),
     )
-    outputs.file(project.file("src/main/jniLibs/arm64-v8a/libpm3android.so"))
+    outputs.file(generatedJniLibsDir.map { it.file("arm64-v8a/libpm3android.so") })
 }
 
 android {
@@ -123,8 +124,8 @@ android {
         applicationId = "com.farmacia.pm3android"
         minSdk = 26
         targetSdk = 37
-        versionCode = 25000
-        versionName = "2.5.0"
+        versionCode = 25010
+        versionName = "2.5.1"
 
         ndk {
             // The only device flavour this project targets.
@@ -164,6 +165,12 @@ android {
             if (keystorePropertiesFile.isFile) {
                 signingConfig = signingConfigs.getByName("release")
             }
+        }
+    }
+
+    sourceSets {
+        named("main") {
+            jniLibs.directories.add(generatedJniLibsDir.get().asFile.absolutePath)
         }
     }
 
@@ -239,28 +246,27 @@ val allowIncompleteRelease = providers.gradleProperty("allowIncompleteRelease")
     .map { it.toBoolean() }
     .getOrElse(false)
 
-// The signing configuration is checked before anything is packaged, so a
-// unsigned build cannot replace a good APK with a useless one.
-gradle.taskGraph.whenReady {
-    val releaseRequested = allTasks.any { it.name == "assembleRelease" }
-    if (releaseRequested && !allowIncompleteRelease && !keystorePropertiesFile.isFile) {
-        throw GradleException(
-            "Release APK would be unsigned: create keystore.properties from " +
-                "keystore.properties.example (and release.jks), or pass " +
-                "-PallowIncompleteRelease=true for a compile-only build.",
-        )
-    }
-}
+val hasReleaseKeystore = keystorePropertiesFile.isFile
+val releaseApkOutputDir = layout.buildDirectory.dir("outputs/apk/release")
 
 // AGP creates the assemble task after evaluation: match it lazily instead of
-// looking it up by name at configuration time.
+// using gradle.taskGraph.whenReady (which breaks Configuration Cache).
 tasks.matching { it.name == "assembleRelease" }.configureEach {
+    doFirst {
+        if (!allowIncompleteRelease && !hasReleaseKeystore) {
+            throw GradleException(
+                "Release APK would be unsigned: create keystore.properties from " +
+                    "keystore.properties.example (and release.jks), or pass " +
+                    "-PallowIncompleteRelease=true for a compile-only build.",
+            )
+        }
+    }
     doLast {
         if (allowIncompleteRelease) {
             logger.lifecycle("assembleRelease: package checks skipped (allowIncompleteRelease).")
             return@doLast
         }
-        val apkDir = layout.buildDirectory.dir("outputs/apk/release").get().asFile
+        val apkDir = releaseApkOutputDir.get().asFile
         val apk = apkDir.listFiles { file -> file.extension == "apk" }
             ?.maxByOrNull { it.lastModified() }
             ?: throw GradleException("assembleRelease produced no APK in $apkDir")

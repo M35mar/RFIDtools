@@ -45,10 +45,11 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -65,10 +66,14 @@ import com.farmacia.pm3android.data.Pm3File
 import com.farmacia.pm3android.ui.components.AccentBadge
 import com.farmacia.pm3android.ui.components.ConfirmDialog
 import com.farmacia.pm3android.ui.components.EmptyState
+import com.farmacia.pm3android.ui.components.stageFileForShare
 import com.farmacia.pm3android.ui.console.Pm3ViewModel
 import com.farmacia.pm3android.ui.theme.pm3Accents
 import com.farmacia.pm3android.util.formatBytes
 import com.farmacia.pm3android.util.formatDate
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun FilesScreen(
@@ -77,11 +82,12 @@ fun FilesScreen(
     onEditDump: (java.io.File) -> Unit,
     onOpenDiff: () -> Unit = {},
 ) {
-    val files by viewModel.files.collectAsState()
-    val loading by viewModel.filesLoading.collectAsState()
-    val fileOpBusy by viewModel.fileOpBusy.collectAsState()
-    val settings by viewModel.settings.collectAsState()
+    val files by viewModel.files.collectAsStateWithLifecycle()
+    val loading by viewModel.filesLoading.collectAsStateWithLifecycle()
+    val fileOpBusy by viewModel.fileOpBusy.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     var filterName by rememberSaveable { mutableStateOf<String?>(FileCategory.DUMP.name) }
     val filter = filterName?.let { runCatching { FileCategory.valueOf(it) }.getOrNull() }
@@ -259,7 +265,9 @@ fun FilesScreen(
                         enabled = !fileOpBusy,
                         onOpen = { onEditDump(entry.file) },
                         onRestore = { onRestore(entry.file) },
-                        onShare = { shareFile(context, entry.file) },
+                        onShare = {
+                            scope.launch { shareFile(context, entry.file) }
+                        },
                         onExport = {
                             pendingExportPath = entry.relativePath
                             exportLauncher.launch(entry.file.name)
@@ -448,12 +456,15 @@ private fun FileRowContent(
     }
 }
 
-private fun shareFile(context: Context, file: java.io.File) {
+private suspend fun shareFile(context: Context, file: java.io.File) {
     runCatching {
+        val staged = withContext(Dispatchers.IO) {
+            stageFileForShare(context, file)
+        }
         val uri: Uri = FileProvider.getUriForFile(
             context,
             context.packageName + ".fileprovider",
-            file,
+            staged,
         )
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "application/octet-stream"

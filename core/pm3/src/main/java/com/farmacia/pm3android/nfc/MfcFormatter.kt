@@ -63,7 +63,17 @@ class MfcFormatter(private val transport: ClassicTransport) {
             sectorCount = size.sectors,
             keys = keys,
             authenticate = { s, k, a -> transport.authenticate(s, k, a) },
+            abort = abort,
         )
+        if (abort()) {
+            return RestoreReport(
+                dumpName = "Factory Format",
+                tagLabel = size.label,
+                steps = emptyList(),
+                durationMs = System.currentTimeMillis() - started,
+                aborted = true,
+            )
+        }
         if (keyMap.isEmpty()) {
             throw TagAuthException("nessun settore apribile con le chiavi selezionate")
         }
@@ -169,7 +179,15 @@ class MfcFormatter(private val transport: ClassicTransport) {
                     steps += StepResult(trailerBlock, StepStatus.FAILED, StepNote.WRITE_FAILED)
                 } else {
                     val okNewKey = transport.authenticate(sector, MFC_DEFAULT_KEY, true)
-                    steps += if (okNewKey) {
+                    val readBack = if (okNewKey) {
+                        runCatching { transport.readBlock(trailerBlock) }.getOrNull()
+                    } else {
+                        null
+                    }
+                    val verified = readBack != null &&
+                        readBack.copyOfRange(6, 10).contentEquals(MfcAccess.DEFAULT) &&
+                        readBack.copyOfRange(10, 16).contentEquals(MFC_DEFAULT_KEY)
+                    steps += if (verified) {
                         StepResult(trailerBlock, StepStatus.VERIFIED)
                     } else {
                         StepResult(trailerBlock, StepStatus.FAILED, StepNote.VERIFY_FAILED)

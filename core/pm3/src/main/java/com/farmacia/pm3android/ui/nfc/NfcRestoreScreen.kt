@@ -7,6 +7,7 @@
 package com.farmacia.pm3android.ui.nfc
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -91,6 +92,10 @@ fun NfcRestoreScreen(
 ) {
     val activity = LocalActivity.current
     val session = remember(activity) { activity?.let { NfcSession(it) } }
+
+    BackHandler(enabled = true) {
+        if (!state.busy) onClose()
+    }
 
     var nfcEnabled by remember { mutableStateOf(session?.isEnabled == true) }
     val lifecycleOwner = LocalLifecycleOwner.current

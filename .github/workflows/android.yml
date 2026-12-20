@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: android-${{ github.workflow }}-${{ github.ref }}
@@ -22,23 +22,37 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout (with PM3 submodule)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: recursive
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up Python 3.14
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
 
+      - name: Check EN/IT strings.xml key parity
+        run: |
+          python3 - <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          en = {e.attrib['name'] for e in ET.parse('core/pm3/src/main/res/values/strings.xml').getroot().findall('string')}
+          it = {e.attrib['name'] for e in ET.parse('core/pm3/src/main/res/values-it/strings.xml').getroot().findall('string')}
+          only_en, only_it = sorted(en - it), sorted(it - en)
+          print(f"strings.xml parity: EN={len(en)} IT={len(it)}")
+          if only_en or only_it:
+              if only_en: print("Missing in IT:", only_en, file=sys.stderr)
+              if only_it: print("Missing in EN:", only_it, file=sys.stderr)
+              sys.exit(1)
+          PY
+
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
 
       - name: Install SDK packages
         run: |
@@ -49,10 +63,42 @@ jobs:
             "cmake;3.22.1"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v6
+        uses: gradle/actions/setup-gradle@34200a0beec884c862797c4cb3a7f0a9a0ce5c28 # v6
 
       - name: Unit tests, lint and debug build
         run: ./gradlew :core:pm3:testDebugUnitTest :core:pm3:lintDebug :core:pm3:assembleDebug --stacktrace
+
+      - name: Verify 16 KB ELF alignment and JNI_OnLoad export
+        run: |
+          set -euo pipefail
+          APK="core/pm3/build/outputs/apk/debug/pm3-debug.apk"
+          READELF="${ANDROID_HOME}/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          NM="${ANDROID_HOME}/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$APK" "$TMP"
+          found=0
+          while IFS= read -r -d '' so; do
+            found=$((found + 1))
+            aligns=$("$READELF" -lW "$so" | awk '$1=="LOAD" {print $NF}')
+            for a in $aligns; do
+              dec=$((a))
+              if [ "$dec" -lt 16384 ]; then
+                echo "FAIL: $so has LOAD segment alignment $a (< 16384)" >&2
+                exit 1
+              fi
+            done
+            echo "OK (16 KB aligned): ${so#$TMP/}"
+          done < <(find "$TMP/lib" -name '*.so' -print0)
+          if [ "$found" -eq 0 ]; then
+            echo "FAIL: no .so files found in $APK" >&2
+            exit 1
+          fi
+          "$NM" -D --defined-only "$TMP/lib/arm64-v8a/libpm3android.so" | grep -q ' JNI_OnLoad$' || {
+            echo "FAIL: JNI_OnLoad not exported in libpm3android.so" >&2
+            exit 1
+          }
+          echo "OK: JNI_OnLoad exported in libpm3android.so"
 
       - name: Check release tag matches versionName
         if: startsWith(github.ref, 'refs/tags/')
@@ -99,7 +145,7 @@ jobs:
 
       - name: Upload debug APK artifact
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rfidtools-debug-apk
           path: core/pm3/build/outputs/apk/debug/pm3-debug.apk
@@ -107,34 +153,45 @@ jobs:
 
       - name: Upload release APK artifact
         if: startsWith(github.ref, 'refs/tags/')
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rfidtools-release-apk
           path: core/pm3/build/outputs/apk/release/pm3-release.apk
           if-no-files-found: error
 
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout (CHANGELOG only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download release APK artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: rfidtools-release-apk
+          path: release-apk
+
       - name: Publish release APK
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           VERSION="${TAG#v}"
-          APK="core/pm3/build/outputs/apk/release/pm3-release.apk"
+          APK="release-apk/pm3-release.apk"
           NOTES="$(mktemp)"
 
-          # Release body: the whole CHANGELOG section of the tagged version.
-          # Printing every line (not just those starting with "- ") keeps the
-          # continuation lines of a wrapped bullet and the subsection headings,
-          # which the previous filter cut mid-sentence.
           HIGHLIGHTS="$(awk -v ver="## ${VERSION}" '
             substr($0, 1, length(ver)) == ver { in_section = 1; next }
             in_section && /^## / { exit }
             in_section { print }
           ' CHANGELOG.md | sed -e '/./,$!d')"
 
-          # A tag without a CHANGELOG section still gets a usable body.
           if [ -z "${HIGHLIGHTS}" ]; then
             HIGHLIGHTS="See CHANGELOG.md for the changes in this release."
           fi

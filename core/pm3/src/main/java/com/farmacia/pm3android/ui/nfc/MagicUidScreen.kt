@@ -8,6 +8,7 @@
 
 package com.farmacia.pm3android.ui.nfc
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -75,6 +76,10 @@ fun MagicUidScreen(
 ) {
     val activity = LocalActivity.current
     val session = remember(activity) { activity?.let { NfcSession(it) } }
+
+    BackHandler(enabled = true) {
+        if (!state.busy) onClose()
+    }
 
     var nfcEnabled by remember { mutableStateOf(session?.isEnabled == true) }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -312,9 +317,13 @@ private fun UidDoneCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
-                imageVector = Icons.Filled.CheckCircle,
+                imageVector = if (result.verified) Icons.Filled.CheckCircle else Icons.Filled.Warning,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
+                tint = if (result.verified) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.tertiary
+                },
             )
             Text(
                 text = stringResource(R.string.uid_done_body, result.newUid.toHex()),

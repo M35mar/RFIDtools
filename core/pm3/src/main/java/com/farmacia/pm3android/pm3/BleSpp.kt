@@ -24,6 +24,7 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
+import com.farmacia.pm3android.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -152,19 +153,19 @@ class BleSpp(private val context: Context) {
     @SuppressLint("MissingPermission")
     @Throws(IOException::class)
     suspend fun open(address: String): Pm3Port = withContext(Dispatchers.IO) {
-        val current = adapter ?: throw IOException("Bluetooth non supportato")
+        val current = adapter ?: throw IOException(context.getString(R.string.bt_err_unsupported))
         if (!BluetoothPermissions.has(context, scan = false)) {
-            throw IOException("Permesso Bluetooth mancante")
+            throw IOException(context.getString(R.string.bt_err_permission_missing))
         }
-        if (!current.isEnabled) throw IOException("Bluetooth spento")
+        if (!current.isEnabled) throw IOException(context.getString(R.string.bt_err_disabled))
         if (!BluetoothAddress.isValid(address)) {
-            throw IOException("Indirizzo Bluetooth non valido")
+            throw IOException(context.getString(R.string.bt_err_invalid_address))
         }
 
         val device = try {
             current.getRemoteDevice(BluetoothAddress.normalize(address))
         } catch (t: IllegalArgumentException) {
-            throw IOException("Indirizzo Bluetooth non valido", t)
+            throw IOException(context.getString(R.string.bt_err_invalid_address), t)
         }
 
         val link = Link(
@@ -187,14 +188,14 @@ class BleSpp(private val context: Context) {
         } catch (t: LinkCancelledException) {
             cancelConnect()
             coroutineContext.ensureActive()
-            throw IOException("Connessione annullata", t)
+            throw IOException(context.getString(R.string.bt_err_cancelled), t)
         } catch (t: CancellationException) {
             cancelConnect()
             throw t
         } catch (t: Throwable) {
             link.close()
             if (t is IOException) throw t
-            throw IOException(t.message ?: "Connessione BLE non riuscita", t)
+            throw IOException(t.message ?: context.getString(R.string.ble_err_connect_failed), t)
         } finally {
             if (activeLink === link) activeLink = null
         }
@@ -246,8 +247,8 @@ class BleSpp(private val context: Context) {
         @Volatile
         private var error: String? = null
 
-        @Volatile
-        private var closed = false
+        private val closedFlag = AtomicBoolean(false)
+        private val closed: Boolean get() = closedFlag.get()
 
         /** Set once open() completed: only an established link is "lost". */
         @Volatile
@@ -275,25 +276,25 @@ class BleSpp(private val context: Context) {
                 false,
                 this,
                 BluetoothDevice.TRANSPORT_LE,
-            ) ?: throw IOException("connectGatt non disponibile")
+            ) ?: throw IOException(context.getString(R.string.ble_err_gatt_unavailable))
             gatt = connection
 
-            await(connected, CONNECT_TIMEOUT_MS, "connessione BLE", isActive)
+            await(connected, CONNECT_TIMEOUT_MS, context.getString(R.string.ble_step_connect), isActive)
 
             if (!connection.discoverServices()) {
-                throw IOException("Scoperta servizi BLE non avviata")
+                throw IOException(context.getString(R.string.ble_err_discover_not_started))
             }
-            await(services, SERVICES_TIMEOUT_MS, "scoperta servizi BLE", isActive)
+            await(services, SERVICES_TIMEOUT_MS, context.getString(R.string.ble_step_discover), isActive)
 
             val characteristic = characteristic
-                ?: throw IOException("Caratteristica BLE non trovata")
+                ?: throw IOException(context.getString(R.string.ble_err_char_not_found))
             requestMtu(connection, isActive)
             subscribe(connection, characteristic, isActive)
             // Mark the link before the tx thread starts: a failure there is a
             // real link loss and must reach the listener.
             established = true
             startWriter()
-            if (closed) throw IOException(error ?: "Connessione BLE chiusa")
+            if (closed) throw IOException(error ?: context.getString(R.string.ble_err_closed))
         }
 
         fun port(): Pm3Port {
@@ -322,10 +323,10 @@ class BleSpp(private val context: Context) {
             isActive: () -> Boolean,
         ) {
             if (!connection.setCharacteristicNotification(characteristic, true)) {
-                throw IOException("Notifiche BLE non attivabili")
+                throw IOException(context.getString(R.string.ble_err_notify_enable))
             }
             val descriptor = descriptor
-                ?: throw IOException("Descrittore CCCD non trovato")
+                ?: throw IOException(context.getString(R.string.ble_err_cccd_not_found))
 
             val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 connection.writeDescriptor(
@@ -338,8 +339,8 @@ class BleSpp(private val context: Context) {
                 @Suppress("DEPRECATION")
                 connection.writeDescriptor(descriptor)
             }
-            if (!started) throw IOException("Attivazione notifiche BLE rifiutata")
-            await(subscribed, SUBSCRIBE_TIMEOUT_MS, "attivazione notifiche BLE", isActive)
+            if (!started) throw IOException(context.getString(R.string.ble_err_notify_rejected))
+            await(subscribed, SUBSCRIBE_TIMEOUT_MS, context.getString(R.string.ble_step_notify), isActive)
         }
 
         private fun startWriter() {
@@ -359,7 +360,7 @@ class BleSpp(private val context: Context) {
                     // like a healthy but idle link.
                     if (!closed) {
                         val reason = t.message?.takeIf { it.isNotBlank() }
-                            ?: "Trasmissione BLE interrotta"
+                            ?: context.getString(R.string.ble_err_tx_interrupted)
                         error = reason
                         reportLinkLost(reason)
                         runCatching { closeInternal() }
@@ -369,12 +370,12 @@ class BleSpp(private val context: Context) {
         }
 
         private fun writeChunk(data: ByteArray) {
-            val connection = gatt ?: throw IOException("GATT non connesso")
+            val connection = gatt ?: throw IOException(context.getString(R.string.ble_err_gatt_not_connected))
             val characteristic = characteristic
-                ?: throw IOException("Caratteristica BLE assente")
+                ?: throw IOException(context.getString(R.string.ble_err_char_missing))
 
             repeat(WRITE_RETRIES) {
-                if (closed) throw IOException("Connessione BLE chiusa")
+                if (closed) throw IOException(context.getString(R.string.ble_err_closed))
                 val latch = CountDownLatch(1)
                 writeStatus = Int.MIN_VALUE
                 writeLatch = latch
@@ -402,15 +403,15 @@ class BleSpp(private val context: Context) {
 
                 if (!latch.await(WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
                     writeLatch = null
-                    throw IOException("Timeout scrittura BLE")
+                    throw IOException(context.getString(R.string.ble_err_write_timeout))
                 }
                 writeLatch = null
                 if (writeStatus != BluetoothGatt.GATT_SUCCESS) {
-                    throw IOException("Scrittura BLE fallita ($writeStatus)")
+                    throw IOException(context.getString(R.string.ble_err_write_failed, writeStatus))
                 }
                 return
             }
-            throw IOException("Scrittura BLE rifiutata")
+            throw IOException(context.getString(R.string.ble_err_write_rejected))
         }
 
         private fun await(
@@ -420,10 +421,10 @@ class BleSpp(private val context: Context) {
             isActive: () -> Boolean,
         ) {
             if (!awaitCountDown(latch, timeoutMs, isActive)) {
-                throw IOException("Timeout $label")
+                throw IOException(context.getString(R.string.ble_err_timeout, label))
             }
             error?.let { throw IOException(it) }
-            if (closed) throw IOException("Connessione BLE chiusa")
+            if (closed) throw IOException(context.getString(R.string.ble_err_closed))
         }
 
         /**
@@ -448,10 +449,10 @@ class BleSpp(private val context: Context) {
             status: Int,
             newState: Int,
         ) {
-            this.gatt = gatt
             if (closed) return
+            this.gatt = gatt
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                val reason = "Errore GATT ($status)"
+                val reason = context.getString(R.string.ble_err_gatt_status, status)
                 error = reason
                 failAll()
                 // Also release the GATT: the waiting handshake has to fail
@@ -465,9 +466,9 @@ class BleSpp(private val context: Context) {
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     val adapterOff = runCatching { !adapterEnabled() }.getOrDefault(false)
                     val reason = if (adapterOff) {
-                        "Bluetooth spento"
+                        context.getString(R.string.bt_err_disabled)
                     } else {
-                        "Dispositivo BLE disconnesso"
+                        context.getString(R.string.ble_err_disconnected)
                     }
                     error = reason
                     failAll()
@@ -480,14 +481,14 @@ class BleSpp(private val context: Context) {
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (closed) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                error = "Scoperta servizi BLE fallita ($status)"
+                error = context.getString(R.string.ble_err_discover_failed, status)
                 failAll()
                 return
             }
             val value = gatt.getService(SERVICE_UUID)
                 ?.getCharacteristic(CHARACTERISTIC_UUID)
             if (value == null) {
-                error = "Servizio BLE del Proxmark5 non trovato"
+                error = context.getString(R.string.ble_err_service_not_found)
                 failAll()
                 return
             }
@@ -505,7 +506,7 @@ class BleSpp(private val context: Context) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 subscribed.countDown()
             } else {
-                error = "Attivazione notifiche BLE fallita ($status)"
+                error = context.getString(R.string.ble_err_notify_failed, status)
                 failAll()
             }
         }
@@ -559,8 +560,7 @@ class BleSpp(private val context: Context) {
         }
 
         private fun closeInternal() {
-            if (closed) return
-            closed = true
+            if (!closedFlag.compareAndSet(false, true)) return
             rx.close()
             tx.close()
             writer?.interrupt()

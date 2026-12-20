@@ -63,6 +63,7 @@ class BleByteBuffer(private val capacityBytes: Int = 512 * 1024) {
             if (closed) return false
             if (sizeBytes + data.size > capacityBytes) {
                 overflowed = true
+                notEmpty.signalAll()
                 return false
             }
             chunks.addLast(data.copyOf())
@@ -75,12 +76,15 @@ class BleByteBuffer(private val capacityBytes: Int = 512 * 1024) {
     /** Blocks until data is available, the buffer is closed, or [length] is read. */
     fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
-        if (overflowed) {
-            throw IOException("buffer overflow: data was dropped")
-        }
         lock.withLock {
-            while (sizeBytes == 0 && !closed) {
+            if (overflowed) {
+                throw IOException("buffer overflow: data was dropped")
+            }
+            while (sizeBytes == 0 && !closed && !overflowed) {
                 notEmpty.await()
+            }
+            if (overflowed) {
+                throw IOException("buffer overflow: data was dropped")
             }
             if (sizeBytes == 0) {
                 return -1

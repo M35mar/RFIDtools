@@ -60,12 +60,16 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -154,12 +158,12 @@ fun ConsoleScreen(viewModel: Pm3ViewModel) {
 
 @Composable
 private fun ConsoleCommandPane(viewModel: Pm3ViewModel) {
-    val connectionState by viewModel.connectionState.collectAsState()
-    val busy by viewModel.busy.collectAsState()
-    val waitingInput by viewModel.waitingInput.collectAsState()
-    val lines by viewModel.lines.collectAsState()
-    val history by viewModel.history.collectAsState()
-    val settings by viewModel.settings.collectAsState()
+    val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val busy by viewModel.busy.collectAsStateWithLifecycle()
+    val waitingInput by viewModel.waitingInput.collectAsStateWithLifecycle()
+    val lines by viewModel.lines.collectAsStateWithLifecycle()
+    val history by viewModel.history.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val consoleTitle = stringResource(R.string.console_title)
@@ -176,17 +180,20 @@ private fun ConsoleCommandPane(viewModel: Pm3ViewModel) {
     val follow = settings.followConsole
     val scrollState = rememberLazyListState()
     val hScrollState = rememberScrollState()
-    val appended by viewModel.consoleCount.collectAsState()
+    val appended by viewModel.consoleCount.collectAsStateWithLifecycle()
     // Desktop-style high-contrast dark terminal canvas so ANSI colours shine.
     val palette = terminalPalette(forceDarkCanvas = true)
     val colored = settings.consoleColors
 
     val activeQuery = if (searchOpen) searchQuery.trim() else ""
-    val visibleLines = remember(lines, activeQuery) {
+    val visibleLines by produceState(initialValue = lines, lines, activeQuery) {
         if (activeQuery.isEmpty()) {
-            lines
+            value = lines
         } else {
-            lines.filter { ConsoleAnsi.stripAnsi(it.raw).contains(activeQuery, ignoreCase = true) }
+            delay(60L)
+            value = withContext(Dispatchers.Default) {
+                lines.filter { it.plain.contains(activeQuery, ignoreCase = true) }
+            }
         }
     }
 

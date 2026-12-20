@@ -205,7 +205,7 @@ class MfuCounterViewModel(application: Application) : AndroidViewModel(applicati
         getApplication<Application>().getString(message)
 
     private fun errorText(t: Throwable): String =
-        t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+        NfcErrorFormatter.format(getApplication(), t)
 
     private fun stepRes(step: MfuCounterStep): Int = when (step) {
         MfuCounterStep.VERSION -> R.string.counter_step_version

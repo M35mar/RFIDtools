@@ -44,7 +44,7 @@ class UsbCdc(private val context: Context) {
         private const val READ_MAX_ERRORS = 20
         private const val READ_FAST_FAIL_MS = READ_TIMEOUT_MS / 2
         private const val WRITE_TIMEOUT_MS = 1000
-        private const val WRITE_MAX_RETRIES = 100
+        private const val WRITE_MAX_RETRIES = 15
 
         private const val ACTION_PERMISSION = "com.farmacia.pm3android.USB_PERMISSION"
     }
@@ -136,7 +136,12 @@ class UsbCdc(private val context: Context) {
             continuation.invokeOnCancellation {
                 runCatching { context.unregisterReceiver(receiver) }
             }
-            manager.requestPermission(device, pendingIntent)
+            try {
+                manager.requestPermission(device, pendingIntent)
+            } catch (t: Throwable) {
+                runCatching { context.unregisterReceiver(receiver) }
+                throw t
+            }
         }
     }
 
@@ -317,9 +322,6 @@ class UsbCdc(private val context: Context) {
                     if (closed) {
                         throw IOException("USB port closed")
                     }
-                    if (!isAttached()) {
-                        throw IOException("USB device detached")
-                    }
                     val result = connection.bulkTransfer(
                         outputEndpoint,
                         buffer,
@@ -331,8 +333,13 @@ class UsbCdc(private val context: Context) {
                         index += result
                         retries = 0
                     } else {
+                        // Only incur the UsbManager.deviceList Binder IPC on
+                        // timeout/error, matching Input.read().
+                        if (!isAttached()) {
+                            throw IOException("USB device detached")
+                        }
                         // Endpoint busy or controller busy: brief back-off
-                        // with a generous retry budget before the link dies.
+                        // with a bounded retry budget before the link dies.
                         retries++
                         if (retries > WRITE_MAX_RETRIES) {
                             throw IOException("USB write failed")

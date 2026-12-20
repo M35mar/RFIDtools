@@ -28,19 +28,20 @@ object Iso15693Dumper {
         when {
             mfg == MFG_NXP && password.size == 4 -> {
                 // NXP ICODE SLIX/SLIX2 addressed PRESENT_PASSWORD (0xB3):
-                // Try Get Random Number (0xB2) first for XORed SLIX2/SLIX session;
-                // fall back to direct payload on clones.
-                val rndResp = runCatching {
-                    transport.transceive(
-                        byteArrayOf(Iso15693.FLAG_ADDRESSED.toByte(), 0xB2.toByte(), MFG_NXP.toByte()) + uid,
-                    )
-                }.getOrNull()
-                val rnd = if (rndResp != null && rndResp.size >= 3 && (rndResp[0].toInt() and 0x01) == 0) {
-                    rndResp.copyOfRange(1, 3)
-                } else {
-                    null
-                }
+                // Fetch a fresh Get Random Number (0xB2) before EACH pwdId
+                // (SLIX2 invalidates the random after a single PRESENT_PASSWORD).
+                var anyAccepted = false
                 for (pwdId in intArrayOf(0x01, 0x02)) { // 0x01 = Read, 0x02 = Write
+                    val rndResp = runCatching {
+                        transport.transceive(
+                            byteArrayOf(Iso15693.FLAG_ADDRESSED.toByte(), 0xB2.toByte(), MFG_NXP.toByte()) + uid,
+                        )
+                    }.getOrNull()
+                    val rnd = if (rndResp != null && rndResp.size >= 3 && (rndResp[0].toInt() and 0x01) == 0) {
+                        rndResp.copyOfRange(1, 3)
+                    } else {
+                        null
+                    }
                     val masked = if (rnd != null) {
                         byteArrayOf(
                             (password[0].toInt() xor rnd[0].toInt()).toByte(),
@@ -56,7 +57,16 @@ object Iso15693Dumper {
                         0xB3.toByte(),
                         MFG_NXP.toByte(),
                     ) + uid + byteArrayOf(pwdId.toByte()) + masked
-                    runCatching { transport.transceive(frame) }
+                    val resp = runCatching { transport.transceive(frame) }.getOrNull()
+                    if (resp != null && resp.isNotEmpty() && (resp[0].toInt() and 0x01) == 0) {
+                        anyAccepted = true
+                    }
+                }
+                if (!anyAccepted) {
+                    throw TagAuthException(
+                        "ISO 15693 password rejected by NXP tag",
+                        errorCode = NfcErrorCode.ISO15693_PWD_REJECTED_NXP,
+                    )
                 }
             }
 
@@ -67,7 +77,13 @@ object Iso15693Dumper {
                     0xB3.toByte(),
                     MFG_STM.toByte(),
                 ) + uid + byteArrayOf(0x01) + pwd8
-                runCatching { transport.transceive(frame) }
+                val resp = runCatching { transport.transceive(frame) }.getOrNull()
+                if (resp == null || resp.isEmpty() || (resp[0].toInt() and 0x01) != 0) {
+                    throw TagAuthException(
+                        "ISO 15693 password rejected by ST25 tag",
+                        errorCode = NfcErrorCode.ISO15693_PWD_REJECTED_ST,
+                    )
+                }
             }
         }
     }
@@ -88,7 +104,10 @@ object Iso15693Dumper {
 
         val uid = sys?.uid ?: fallbackUid
         val firstBlock = Iso15693.parseBlockData(transport.transceive(Iso15693.readBlock(0)))
-            ?: throw TagAuthException("Blocco 0 ISO 15693 illeggibile (possibile protezione password)")
+            ?: throw TagAuthException(
+                "ISO 15693 block 0 unreadable (possible password protection)",
+                errorCode = NfcErrorCode.ISO15693_BLOCK0_UNREADABLE,
+            )
         val blockSize = sys?.blockSize ?: firstBlock.size.takeIf { it in 1..64 } ?: 4
 
         val blocks = mutableListOf<ByteArray>()
@@ -104,7 +123,11 @@ object Iso15693Dumper {
             }
             if (data == null) {
                 if (sys?.blockCount == null && b >= 4) break
-                throw TagAuthException("Lettura ISO 15693 interrotta al blocco $b")
+                throw TagAuthException(
+                    "ISO 15693 read interrupted at block $b",
+                    errorCode = NfcErrorCode.ISO15693_READ_INTERRUPTED,
+                    errorArgs = listOf(b),
+                )
             }
             blocks += data.copyOf(blockSize)
             progress?.onProgress(blocks.size, targetCount)

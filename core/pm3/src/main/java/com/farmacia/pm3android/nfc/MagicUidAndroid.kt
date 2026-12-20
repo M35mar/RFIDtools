@@ -239,7 +239,7 @@ object MagicUidAndroid {
                     oldUid = oldUid,
                     newUid = newUid,
                     method = MagicUidMethod.CLASSIC_APDU,
-                    readBack = actual ?: block0,
+                    readBack = actual,
                     verified = actual != null,
                 )
             }
@@ -256,14 +256,12 @@ object MagicUidAndroid {
             }
             if (!isOk(response)) throw MagicUidUnsupportedException()
 
-            val currentBlock = current ?: runCatching { readBlock0(transport::transceive) }.getOrNull()
-            val plan = MagicUidLayout.buildClassic(family, newUid, currentBlock, oldUid)
             return MagicUidResult(
                 family = family,
                 oldUid = oldUid,
                 newUid = newUid,
                 method = MagicUidMethod.CLASSIC_APDU_UID,
-                readBack = plan.classicBlock0,
+                readBack = null,
                 verified = false,
             )
         } finally {
@@ -295,12 +293,15 @@ object MagicUidAndroid {
             val plan = MagicUidLayout.buildUltralight(newUid, before)
             val pages = plan.ultralightPages ?: throw MagicUidWriteException()
 
-            // Pages 0..2 are written one by one. A failure after the first one
-            // leaves a new BCC0 with the old UID bytes, so the pages already
-            // written are put back from the copy read at the start.
-            var written = 0
+            // Pages 0..2 are written one by one. A failure after or during a
+            // write (e.g. ACK lost in RF after the chip committed the page) can
+            // leave mismatched UID/BCC bytes, so every attempted page up to and
+            // including the failing one is rolled back from [before] and read
+            // back to confirm consistency.
+            var attempted = 0
             try {
                 for ((index, page) in pages.withIndex()) {
+                    attempted = index + 1
                     val command = byteArrayOf(0xA2.toByte(), index.toByte()) + page
                     val response = try {
                         transport.transceive(command)
@@ -314,10 +315,9 @@ object MagicUidAndroid {
                     if (response.isNotEmpty() && response[0] != 0x0A.toByte()) {
                         throw MagicUidWriteException()
                     }
-                    written = index + 1
                 }
             } catch (error: Throwable) {
-                if (!rollbackPages(transport::transceive, before, written)) {
+                if (!rollbackPages(transport::transceive, before, attempted)) {
                     throw MagicUidInconsistentException(error)
                 }
                 throw error
@@ -347,11 +347,12 @@ object MagicUidAndroid {
     }
 
     /**
-     * Rewrites the first [written] pages with [before]. Returns false when the
-     * card refuses, which leaves it in an inconsistent state the user must be
-     * told about.
+     * Rewrites the first [written] pages with [before] and reads them back to
+     * confirm the card actually returned to its initial state. Returns false
+     * when the card refuses or read-back does not match, which leaves it in an
+     * inconsistent state the user must be told about.
      */
-    private fun rollbackPages(
+    internal fun rollbackPages(
         transceive: (ByteArray) -> ByteArray,
         before: ByteArray,
         written: Int,
@@ -369,7 +370,15 @@ object MagicUidAndroid {
             }
             if (response.isNotEmpty() && response[0] != 0x0A.toByte()) return false
         }
-        return true
+        val after = try {
+            readPages(transceive)
+        } catch (_: Throwable) {
+            return false
+        }
+        val checkBytes = written * 4
+        return after.size >= checkBytes &&
+            before.size >= checkBytes &&
+            after.copyOf(checkBytes).contentEquals(before.copyOf(checkBytes))
     }
 
     private fun readPages(transceive: (ByteArray) -> ByteArray): ByteArray {

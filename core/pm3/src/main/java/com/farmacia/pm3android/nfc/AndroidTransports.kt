@@ -23,23 +23,30 @@ import com.farmacia.pm3android.nfc.inspect.RawTagTransport
 import com.farmacia.pm3android.nfc.inspect.TagSession
 import java.io.IOException
 
-// Messages for a card that left the field mid-operation. They are user-facing:
-// the UI shows them instead of a misleading "authentication failed".
-private const val TAG_LOST_AUTH = "carta allontanata durante l'autenticazione"
-private const val TAG_LOST_READ = "carta allontanata durante la lettura"
-private const val TAG_LOST_WRITE = "carta allontanata durante la scrittura"
-private const val TAG_LOST_VALUE = "carta allontanata durante l'operazione sul valore"
+// Fallback English messages for a card that left the field mid-operation;
+// Android UI formats them via NfcErrorCode -> R.string.
+private const val TAG_LOST_AUTH = "Card moved away during authentication"
+private const val TAG_LOST_READ = "Card moved away during read"
+private const val TAG_LOST_WRITE = "Card moved away during write"
+private const val TAG_LOST_VALUE = "Card moved away during value operation"
 
 class AndroidClassicTransport(tag: Tag) : ClassicTransport {
 
     private val tech: MifareClassic = MifareClassic.get(tag)
-        ?: throw TagUnusableException("il tag non è un MIFARE Classic")
+        ?: throw TagUnusableException(
+            "Tag is not a MIFARE Classic",
+            errorCode = NfcErrorCode.TAG_NOT_CLASSIC,
+        )
 
     init {
         try {
             tech.connect()
         } catch (t: Exception) {
-            throw TagUnusableException("connessione al tag non riuscita", t)
+            throw TagUnusableException(
+                "Could not connect to tag",
+                t,
+                errorCode = NfcErrorCode.TAG_CONNECT_FAILED,
+            )
         }
     }
 
@@ -57,7 +64,7 @@ class AndroidClassicTransport(tag: Tag) : ClassicTransport {
             tech.authenticateSectorWithKeyB(sector, key)
         }
     } catch (lost: TagLostException) {
-        throw TagUnusableException(TAG_LOST_AUTH, lost)
+        throw TagUnusableException(TAG_LOST_AUTH, lost, errorCode = NfcErrorCode.TAG_LOST_AUTH)
     } catch (_: IOException) {
         false
     }
@@ -65,14 +72,14 @@ class AndroidClassicTransport(tag: Tag) : ClassicTransport {
     override fun readBlock(block: Int): ByteArray = try {
         tech.readBlock(block)
     } catch (lost: TagLostException) {
-        throw TagUnusableException(TAG_LOST_READ, lost)
+        throw TagUnusableException(TAG_LOST_READ, lost, errorCode = NfcErrorCode.TAG_LOST_READ)
     }
 
     override fun writeBlock(block: Int, data: ByteArray) {
         try {
             tech.writeBlock(block, data)
         } catch (lost: TagLostException) {
-            throw TagUnusableException(TAG_LOST_WRITE, lost)
+            throw TagUnusableException(TAG_LOST_WRITE, lost, errorCode = NfcErrorCode.TAG_LOST_WRITE)
         }
     }
 
@@ -80,7 +87,7 @@ class AndroidClassicTransport(tag: Tag) : ClassicTransport {
         try {
             tech.increment(block, value)
         } catch (lost: TagLostException) {
-            throw TagUnusableException(TAG_LOST_VALUE, lost)
+            throw TagUnusableException(TAG_LOST_VALUE, lost, errorCode = NfcErrorCode.TAG_LOST_VALUE)
         }
     }
 
@@ -88,7 +95,7 @@ class AndroidClassicTransport(tag: Tag) : ClassicTransport {
         try {
             tech.decrement(block, value)
         } catch (lost: TagLostException) {
-            throw TagUnusableException(TAG_LOST_VALUE, lost)
+            throw TagUnusableException(TAG_LOST_VALUE, lost, errorCode = NfcErrorCode.TAG_LOST_VALUE)
         }
     }
 
@@ -96,7 +103,7 @@ class AndroidClassicTransport(tag: Tag) : ClassicTransport {
         try {
             tech.transfer(block)
         } catch (lost: TagLostException) {
-            throw TagUnusableException(TAG_LOST_VALUE, lost)
+            throw TagUnusableException(TAG_LOST_VALUE, lost, errorCode = NfcErrorCode.TAG_LOST_VALUE)
         }
     }
 
@@ -112,7 +119,7 @@ class AndroidClassicTransport(tag: Tag) : ClassicTransport {
 class AndroidIsoDepTransport(tag: Tag, private val log: CommandLog? = null) : IsoDepTransport {
 
     private val tech: IsoDep = IsoDep.get(tag)
-        ?: throw TagUnusableException("il tag non supporta ISO-DEP")
+        ?: throw TagUnusableException("Tag does not support ISO-DEP", errorCode = NfcErrorCode.TAG_NOT_ISODEP)
 
     init {
         try {
@@ -121,13 +128,13 @@ class AndroidIsoDepTransport(tag: Tag, private val log: CommandLog? = null) : Is
         } catch (lost: TagLostException) {
             throw lost
         } catch (t: Exception) {
-            throw TagUnusableException("connessione al tag non riuscita", t)
+            throw TagUnusableException("Could not connect to tag", t, errorCode = NfcErrorCode.TAG_CONNECT_FAILED)
         }
     }
 
     override fun transceive(command: ByteArray): ByteArray {
         val response = tech.transceive(command)
-            ?: throw IOException("risposta NFC vuota")
+            ?: throw NfcIoException("Empty NFC response", errorCode = NfcErrorCode.EMPTY_RESPONSE)
         log?.record(command, response)
         return response
     }
@@ -148,7 +155,7 @@ class AndroidIsoDepTransport(tag: Tag, private val log: CommandLog? = null) : Is
 class AndroidNfcATransport(tag: Tag, private val log: CommandLog? = null) : RawTagTransport {
 
     private val tech: NfcA = NfcA.get(tag)
-        ?: throw TagUnusableException("il tag non supporta NfcA")
+        ?: throw TagUnusableException("Tag does not support NfcA", errorCode = NfcErrorCode.TAG_NOT_NFCA)
 
     init {
         try {
@@ -156,13 +163,13 @@ class AndroidNfcATransport(tag: Tag, private val log: CommandLog? = null) : RawT
         } catch (lost: TagLostException) {
             throw lost
         } catch (t: Exception) {
-            throw TagUnusableException("connessione al tag non riuscita", t)
+            throw TagUnusableException("Could not connect to tag", t, errorCode = NfcErrorCode.TAG_CONNECT_FAILED)
         }
     }
 
     override fun transceive(data: ByteArray): ByteArray {
         val response = tech.transceive(data)
-            ?: throw IOException("risposta NFC vuota")
+            ?: throw NfcIoException("Empty NFC response", errorCode = NfcErrorCode.EMPTY_RESPONSE)
         log?.record(data, response)
         return response
     }
@@ -175,20 +182,21 @@ class AndroidNfcATransport(tag: Tag, private val log: CommandLog? = null) : RawT
 class AndroidUltralightTransport(tag: Tag) : UltralightTransport {
 
     private val tech: NfcA = NfcA.get(tag)
-        ?: throw TagUnusableException("il tag non supporta NfcA")
+        ?: throw TagUnusableException("Tag does not support NfcA", errorCode = NfcErrorCode.TAG_NOT_NFCA)
 
     init {
         try {
             tech.connect()
         } catch (t: Exception) {
-            throw TagUnusableException("connessione al tag non riuscita", t)
+            throw TagUnusableException("Could not connect to tag", t, errorCode = NfcErrorCode.TAG_CONNECT_FAILED)
         }
     }
 
-    override fun transceive(command: ByteArray): ByteArray {
-        val response = tech.transceive(command)
-            ?: throw IOException("risposta NFC vuota")
-        return response
+    override fun transceive(command: ByteArray): ByteArray = try {
+        tech.transceive(command)
+            ?: throw NfcIoException("Empty NFC response", errorCode = NfcErrorCode.EMPTY_RESPONSE)
+    } catch (lost: TagLostException) {
+        throw TagUnusableException(TAG_LOST_WRITE, lost, errorCode = NfcErrorCode.TAG_LOST_WRITE)
     }
 
     override fun close() {
@@ -203,7 +211,7 @@ class AndroidUltralightTransport(tag: Tag) : UltralightTransport {
 class AndroidNfcVTransport(tag: Tag, private val log: CommandLog? = null) : NfcVTransport {
 
     private val tech: NfcV = NfcV.get(tag)
-        ?: throw TagUnusableException("il tag non supporta NfcV")
+        ?: throw TagUnusableException("Tag does not support NfcV", errorCode = NfcErrorCode.TAG_NOT_NFCV)
 
     init {
         try {
@@ -211,13 +219,13 @@ class AndroidNfcVTransport(tag: Tag, private val log: CommandLog? = null) : NfcV
         } catch (lost: TagLostException) {
             throw lost
         } catch (t: Exception) {
-            throw TagUnusableException("connessione al tag non riuscita", t)
+            throw TagUnusableException("Could not connect to tag", t, errorCode = NfcErrorCode.TAG_CONNECT_FAILED)
         }
     }
 
     override fun transceive(command: ByteArray): ByteArray {
         val response = tech.transceive(command)
-            ?: throw IOException("risposta NFC vuota")
+            ?: throw NfcIoException("Empty NFC response", errorCode = NfcErrorCode.EMPTY_RESPONSE)
         log?.record(command, response)
         return response
     }
@@ -231,7 +239,7 @@ class AndroidNfcVTransport(tag: Tag, private val log: CommandLog? = null) : NfcV
 class AndroidNfcFTransport(tag: Tag, private val log: CommandLog? = null) : NfcFTransport {
 
     private val tech: NfcF = NfcF.get(tag)
-        ?: throw TagUnusableException("il tag non supporta NfcF")
+        ?: throw TagUnusableException("Tag does not support NfcF", errorCode = NfcErrorCode.TAG_NOT_NFCF)
 
     init {
         try {
@@ -239,13 +247,13 @@ class AndroidNfcFTransport(tag: Tag, private val log: CommandLog? = null) : NfcF
         } catch (lost: TagLostException) {
             throw lost
         } catch (t: Exception) {
-            throw TagUnusableException("connessione al tag non riuscita", t)
+            throw TagUnusableException("Could not connect to tag", t, errorCode = NfcErrorCode.TAG_CONNECT_FAILED)
         }
     }
 
     override fun transceive(command: ByteArray): ByteArray {
         val response = tech.transceive(command)
-            ?: throw IOException("risposta NFC vuota")
+            ?: throw NfcIoException("Empty NFC response", errorCode = NfcErrorCode.EMPTY_RESPONSE)
         log?.record(command, response)
         return response
     }
@@ -259,7 +267,7 @@ class AndroidNfcFTransport(tag: Tag, private val log: CommandLog? = null) : NfcF
 class AndroidNfcBTransport(tag: Tag, private val log: CommandLog? = null) : NfcBTransport {
 
     private val tech: NfcB = NfcB.get(tag)
-        ?: throw TagUnusableException("il tag non supporta NfcB")
+        ?: throw TagUnusableException("Tag does not support NfcB", errorCode = NfcErrorCode.TAG_NOT_NFCB)
 
     init {
         try {
@@ -267,13 +275,13 @@ class AndroidNfcBTransport(tag: Tag, private val log: CommandLog? = null) : NfcB
         } catch (lost: TagLostException) {
             throw lost
         } catch (t: Exception) {
-            throw TagUnusableException("connessione al tag non riuscita", t)
+            throw TagUnusableException("Could not connect to tag", t, errorCode = NfcErrorCode.TAG_CONNECT_FAILED)
         }
     }
 
     override fun transceive(command: ByteArray): ByteArray {
         val response = tech.transceive(command)
-            ?: throw IOException("risposta NFC vuota")
+            ?: throw NfcIoException("Empty NFC response", errorCode = NfcErrorCode.EMPTY_RESPONSE)
         log?.record(command, response)
         return response
     }

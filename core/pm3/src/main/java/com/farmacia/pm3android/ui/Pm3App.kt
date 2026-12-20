@@ -56,13 +56,16 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -145,24 +148,12 @@ fun Pm3App(
     val diffViewModel: DumpDiffViewModel = viewModel()
     val type2PwdViewModel: Type2PasswordViewModel = viewModel()
     val hceViewModel: HceViewModel = viewModel()
-    val settings by viewModel.settings.collectAsState()
-    val files by viewModel.files.collectAsState()
-    val connectionState by viewModel.connectionState.collectAsState()
-    val busy by viewModel.busy.collectAsState()
-    val device by viewModel.device.collectAsState()
-    val updateState by viewModel.updateState.collectAsState()
-    val updatePrompt by viewModel.updatePrompt.collectAsState()
-    val restoreState by restoreViewModel.state.collectAsState()
-    val editorState by editorViewModel.state.collectAsState()
-    val inspectState by inspectViewModel.state.collectAsState()
-    val apduState by apduViewModel.state.collectAsState()
-    val counterState by counterViewModel.state.collectAsState()
-    val valueState by valueViewModel.state.collectAsState()
-    val uidState by uidViewModel.state.collectAsState()
-    val ndefWriterState by ndefWriterViewModel.state.collectAsState()
-    val diffState by diffViewModel.state.collectAsState()
-    val type2PwdState by type2PwdViewModel.state.collectAsState()
-    val hceState by hceViewModel.state.collectAsState()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val busy by viewModel.busy.collectAsStateWithLifecycle()
+    val device by viewModel.device.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val updatePrompt by viewModel.updatePrompt.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var selected by rememberSaveable { mutableIntStateOf(0) }
     val context = LocalContext.current
@@ -228,14 +219,24 @@ fun Pm3App(
 
     // A dump created with the phone NFC reader lands in the app folder, so the
     // Files tab must be refreshed to show it without a manual pull.
-    LaunchedEffect(restoreState.savedName) {
-        if (restoreState.savedName != null) viewModel.refreshFiles()
+    LaunchedEffect(restoreViewModel) {
+        restoreViewModel.state
+            .map { it.savedName }
+            .distinctUntilChanged()
+            .collect { savedName ->
+                if (savedName != null) viewModel.refreshFiles()
+            }
     }
 
     // The editor writes to an existing file: refresh the Data tab so size and
     // modification date stay in sync with what was saved.
-    LaunchedEffect(editorState.savedToken) {
-        if (editorState.savedToken > 0) viewModel.refreshFiles()
+    LaunchedEffect(editorViewModel) {
+        editorViewModel.state
+            .map { it.savedToken }
+            .distinctUntilChanged()
+            .collect { token ->
+                if (token > 0) viewModel.refreshFiles()
+            }
     }
 
     Pm3Theme(settings) {
@@ -451,34 +452,138 @@ fun Pm3App(
                     )
                 }
 
-                if (editorState.visible) {
-                    DumpEditorScreen(
-                        state = editorState,
-                        viewModel = editorViewModel,
-                    )
-                }
+                Pm3OverlayHost(
+                    viewModel = viewModel,
+                    restoreViewModel = restoreViewModel,
+                    editorViewModel = editorViewModel,
+                    inspectViewModel = inspectViewModel,
+                    apduViewModel = apduViewModel,
+                    counterViewModel = counterViewModel,
+                    valueViewModel = valueViewModel,
+                    uidViewModel = uidViewModel,
+                    ndefWriterViewModel = ndefWriterViewModel,
+                    diffViewModel = diffViewModel,
+                    type2PwdViewModel = type2PwdViewModel,
+                    hceViewModel = hceViewModel,
+                    onSelectTab = { selected = it },
+                )
+            }
+        }
+    }
+}
 
-                // The NFC restore overlay lives above the Scaffold so it
-                // covers the bottom navigation and keeps reader mode active
-                // while a tag is being written.
-                if (restoreState.visible) {
+private enum class OverlayId {
+    EDITOR,
+    RESTORE,
+    INSPECT,
+    DIFF,
+    TYPE2_PWD,
+    HCE,
+    COUNTER,
+    VALUE,
+    UID,
+    NDEF_WRITER,
+    APDU,
+}
+
+@Composable
+private fun Pm3OverlayHost(
+    viewModel: Pm3ViewModel,
+    restoreViewModel: NfcRestoreViewModel,
+    editorViewModel: DumpEditorViewModel,
+    inspectViewModel: TagInspectViewModel,
+    apduViewModel: ApduConsoleViewModel,
+    counterViewModel: MfuCounterViewModel,
+    valueViewModel: MfcValueViewModel,
+    uidViewModel: MagicUidViewModel,
+    ndefWriterViewModel: NdefWriterViewModel,
+    diffViewModel: DumpDiffViewModel,
+    type2PwdViewModel: Type2PasswordViewModel,
+    hceViewModel: HceViewModel,
+    onSelectTab: (Int) -> Unit,
+) {
+    val editorVisible by remember(editorViewModel) {
+        editorViewModel.state.map { it.visible }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    val restoreVisible by remember(restoreViewModel) {
+        restoreViewModel.state.map { it.visible }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    val inspectVisible by remember(inspectViewModel) {
+        inspectViewModel.state.map { it.visible }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    val diffVisible by remember(diffViewModel) {
+        diffViewModel.state.map { it.visible }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    val type2PwdVisible by remember(type2PwdViewModel) {
+        type2PwdViewModel.state.map { it.visible }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    val hceVisible by remember(hceViewModel) {
+        hceViewModel.state.map { it.visible }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    val counterVisible by remember(counterViewModel) {
+        counterViewModel.state.map { it.visible }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    val valueVisible by remember(valueViewModel) {
+        valueViewModel.state.map { it.visible }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    val uidVisible by remember(uidViewModel) {
+        uidViewModel.state.map { it.visible }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    val ndefWriterVisible by remember(ndefWriterViewModel) {
+        ndefWriterViewModel.state.map { it.visible }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    val apduVisible by remember(apduViewModel) {
+        apduViewModel.state.map { it.visible }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+
+    // Explicit Z-order stack: whichever overlay opens most recently sits on top,
+    // even when DumpEditor is opened from another overlay.
+    val stack = remember { mutableStateListOf<OverlayId>() }
+    fun sync(id: OverlayId, visible: Boolean) {
+        if (visible) {
+            if (id !in stack) stack.add(id)
+        } else {
+            stack.remove(id)
+        }
+    }
+    LaunchedEffect(editorVisible) { sync(OverlayId.EDITOR, editorVisible) }
+    LaunchedEffect(restoreVisible) { sync(OverlayId.RESTORE, restoreVisible) }
+    LaunchedEffect(inspectVisible) { sync(OverlayId.INSPECT, inspectVisible) }
+    LaunchedEffect(diffVisible) { sync(OverlayId.DIFF, diffVisible) }
+    LaunchedEffect(type2PwdVisible) { sync(OverlayId.TYPE2_PWD, type2PwdVisible) }
+    LaunchedEffect(hceVisible) { sync(OverlayId.HCE, hceVisible) }
+    LaunchedEffect(counterVisible) { sync(OverlayId.COUNTER, counterVisible) }
+    LaunchedEffect(valueVisible) { sync(OverlayId.VALUE, valueVisible) }
+    LaunchedEffect(uidVisible) { sync(OverlayId.UID, uidVisible) }
+    LaunchedEffect(ndefWriterVisible) { sync(OverlayId.NDEF_WRITER, ndefWriterVisible) }
+    LaunchedEffect(apduVisible) { sync(OverlayId.APDU, apduVisible) }
+
+    stack.forEach { overlay ->
+        when (overlay) {
+            OverlayId.EDITOR -> {
+                val state by editorViewModel.state.collectAsStateWithLifecycle()
+                if (state.visible) {
+                    DumpEditorScreen(state = state, viewModel = editorViewModel)
+                }
+            }
+            OverlayId.RESTORE -> {
+                val state by restoreViewModel.state.collectAsStateWithLifecycle()
+                if (state.visible) {
                     NfcRestoreScreen(
-                        state = restoreState,
+                        state = state,
                         viewModel = restoreViewModel,
                         onClose = restoreViewModel::close,
                     )
                 }
-
-                // The inspector is a second NFC overlay, independent from the
-                // restore flow: it only reads and never writes the tag.
-                if (inspectState.visible) {
+            }
+            OverlayId.INSPECT -> {
+                val state by inspectViewModel.state.collectAsStateWithLifecycle()
+                if (state.visible) {
                     TagInspectScreen(
-                        state = inspectState,
+                        state = state,
                         viewModel = inspectViewModel,
                         onClose = inspectViewModel::close,
                         onOpenDumpFlow = {
-                            // The full read flow owns key files and passwords:
-                            // hand the tag over instead of duplicating them here.
                             inspectViewModel.close()
                             restoreViewModel.startDump()
                         },
@@ -495,77 +600,89 @@ fun Pm3App(
                         },
                         onHandOffToPm3 = { cmd ->
                             inspectViewModel.close()
-                            selected = 1
+                            onSelectTab(1)
                             viewModel.handOffCommandFromNfc(cmd)
                         },
                     )
                 }
-
-                if (diffState.visible) {
+            }
+            OverlayId.DIFF -> {
+                val state by diffViewModel.state.collectAsStateWithLifecycle()
+                val files by viewModel.files.collectAsStateWithLifecycle()
+                if (state.visible) {
                     DumpDiffScreen(
-                        state = diffState,
+                        state = state,
                         files = files,
                         viewModel = diffViewModel,
                         onClose = diffViewModel::close,
                     )
                 }
-
-                if (type2PwdState.visible) {
+            }
+            OverlayId.TYPE2_PWD -> {
+                val state by type2PwdViewModel.state.collectAsStateWithLifecycle()
+                if (state.visible) {
                     Type2PasswordScreen(
-                        state = type2PwdState,
+                        state = state,
                         viewModel = type2PwdViewModel,
                         onClose = type2PwdViewModel::close,
                     )
                 }
-
-                if (hceState.visible) {
+            }
+            OverlayId.HCE -> {
+                val state by hceViewModel.state.collectAsStateWithLifecycle()
+                if (state.visible) {
                     HceEmulatorScreen(
-                        state = hceState,
+                        state = state,
                         viewModel = hceViewModel,
                         onClose = hceViewModel::close,
                     )
                 }
-
-                // The two write tools sit above the inspector so the user can
-                // open them from a tag that was just read and go back to it
-                // afterwards.
-                if (counterState.visible) {
+            }
+            OverlayId.COUNTER -> {
+                val state by counterViewModel.state.collectAsStateWithLifecycle()
+                if (state.visible) {
                     MfuCounterScreen(
-                        state = counterState,
+                        state = state,
                         viewModel = counterViewModel,
                         onClose = counterViewModel::close,
                     )
                 }
-
-                if (valueState.visible) {
+            }
+            OverlayId.VALUE -> {
+                val state by valueViewModel.state.collectAsStateWithLifecycle()
+                if (state.visible) {
                     MfcValueScreen(
-                        state = valueState,
+                        state = state,
                         viewModel = valueViewModel,
                         onClose = valueViewModel::close,
                     )
                 }
-
-                if (uidState.visible) {
+            }
+            OverlayId.UID -> {
+                val state by uidViewModel.state.collectAsStateWithLifecycle()
+                if (state.visible) {
                     MagicUidScreen(
-                        state = uidState,
+                        state = state,
                         viewModel = uidViewModel,
                         onClose = uidViewModel::close,
                     )
                 }
-
-                if (ndefWriterState.visible) {
+            }
+            OverlayId.NDEF_WRITER -> {
+                val state by ndefWriterViewModel.state.collectAsStateWithLifecycle()
+                if (state.visible) {
                     NdefWriterScreen(
-                        state = ndefWriterState,
+                        state = state,
                         viewModel = ndefWriterViewModel,
                         onClose = ndefWriterViewModel::close,
                     )
                 }
-
-                // The APDU console is the manual escape hatch: same overlay
-                // level, its own ISO-DEP connection.
-                if (apduState.visible) {
+            }
+            OverlayId.APDU -> {
+                val state by apduViewModel.state.collectAsStateWithLifecycle()
+                if (state.visible) {
                     ApduConsoleScreen(
-                        state = apduState,
+                        state = state,
                         viewModel = apduViewModel,
                         onClose = apduViewModel::close,
                     )

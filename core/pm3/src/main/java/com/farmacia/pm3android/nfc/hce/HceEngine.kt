@@ -110,12 +110,12 @@ class Type4TagEmulator(ndefMessage: ByteArray) {
                 selectedFile = SelectedFile.NONE
                 return Reply(SW_OK, "SELECT NDEF Tag App")
             }
-            return Reply(SW_FILE_NOT_FOUND, "AID sconosciuto (${data.toHex()})")
+            return Reply(SW_FILE_NOT_FOUND, "Unknown AID (${data.toHex()})")
         }
 
         // SELECT Elementary File (CC E103 or NDEF E104)
         if (p1 == 0x00 && (p2 == 0x0C || p2 == 0x00) && lc == 2) {
-            if (!appSelected) return Reply(SW_FILE_NOT_FOUND, "App non selezionata")
+            if (!appSelected) return Reply(SW_FILE_NOT_FOUND, "Application not selected")
             val fid = ((data[0].toInt() and 0xFF) shl 8) or (data[1].toInt() and 0xFF)
             return when (fid) {
                 0xE103 -> {
@@ -126,24 +126,34 @@ class Type4TagEmulator(ndefMessage: ByteArray) {
                     selectedFile = SelectedFile.NDEF
                     Reply(SW_OK, "SELECT NDEF (E104)")
                 }
-                else -> Reply(SW_FILE_NOT_FOUND, "EF 0x%04X non trovato".format(fid))
+                else -> Reply(SW_FILE_NOT_FOUND, "EF 0x%04X not found".format(fid))
             }
         }
 
-        return Reply(SW_INCORRECT_P1P2, "SELECT P1/P2 non supportati")
+        return Reply(SW_INCORRECT_P1P2, "Unsupported SELECT P1/P2")
     }
 
     private fun handleReadBinary(apdu: ByteArray, p1: Int, p2: Int): Reply {
-        if ((p1 and 0x80) != 0) return Reply(SW_INCORRECT_P1P2, "SFI non supportato")
+        if ((p1 and 0x80) != 0) return Reply(SW_INCORRECT_P1P2, "SFI not supported")
         val fileBytes = when (selectedFile) {
             SelectedFile.CC -> ccFile
             SelectedFile.NDEF -> ndefFile
-            SelectedFile.NONE -> return Reply(SW_CONDITIONS_NOT_SATISFIED, "Nessun EF selezionato")
+            SelectedFile.NONE -> return Reply(SW_CONDITIONS_NOT_SATISFIED, "No EF selected")
         }
         val offset = (p1 shl 8) or p2
         if (offset > fileBytes.size) return Reply(SW_WRONG_OFFSET, "Offset > EOF")
-        val leRaw = if (apdu.size >= 5) apdu[apdu.lastIndex].toInt() and 0xFF else 0
-        val requested = if (leRaw == 0) 256 else leRaw
+        // ISO 7816-4 Case 2S (5 bytes: short Le) or Case 2E (7 bytes: 00 + 2-byte Le).
+        val requested = when {
+            apdu.size == 5 -> {
+                val le = apdu[4].toInt() and 0xFF
+                if (le == 0) 256 else le
+            }
+            apdu.size == 7 && apdu[4].toInt() == 0 -> {
+                val le = ((apdu[5].toInt() and 0xFF) shl 8) or (apdu[6].toInt() and 0xFF)
+                if (le == 0) 65536 else le
+            }
+            else -> return Reply(SW_WRONG_LENGTH, "READ BINARY Le errato")
+        }
         val available = (fileBytes.size - offset).coerceAtLeast(0)
         val count = minOf(requested, available)
         val slice = fileBytes.copyOfRange(offset, offset + count)
@@ -202,7 +212,7 @@ object CustomApduMatcher {
                 ?: Type4TagEmulator.SW_OK
             return resp to "Rule: ${best.label}"
         }
-        return Type4TagEmulator.SW_FILE_NOT_FOUND to "Nessuna regola (6A82)"
+        return Type4TagEmulator.SW_FILE_NOT_FOUND to "No matching rule (6A82)"
     }
 }
 

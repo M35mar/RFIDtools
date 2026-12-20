@@ -7,18 +7,20 @@
 
 package com.farmacia.pm3android.ui.nfc
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AddCircle
@@ -145,6 +147,10 @@ fun TagInspectScreen(
     val activity = LocalActivity.current
     val session = remember(activity) { activity?.let { NfcSession(it) } }
 
+    BackHandler(enabled = true) {
+        if (!state.busy && state.dump.stage != DumpStage.READING) onClose()
+    }
+
     var nfcEnabled by remember { mutableStateOf(session?.isEnabled == true) }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, session) {
@@ -188,16 +194,15 @@ fun TagInspectScreen(
                 )
             },
         ) { padding ->
-            Column(
+            LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(padding)
-                    .verticalScroll(rememberScrollState())
-                    .padding(12.dp),
+                    .padding(padding),
+                contentPadding = PaddingValues(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 when {
-                    state.identity != null -> ResultContent(
+                    state.identity != null -> resultItems(
                         state = state,
                         viewModel = viewModel,
                         onClose = onClose,
@@ -210,28 +215,31 @@ fun TagInspectScreen(
                         onHandOffToPm3 = onHandOffToPm3,
                     )
 
-                    state.busy -> ReadingCard()
-                    !nfcEnabled -> OffCard(
-                        onOpenSettings = {
-                            activity?.let { NfcSession.openSystemSettings(it) }
-                        },
-                    )
+                    state.busy -> item(key = "reading") { ReadingCard() }
+                    !nfcEnabled -> item(key = "off") {
+                        OffCard(
+                            onOpenSettings = {
+                                activity?.let { NfcSession.openSystemSettings(it) }
+                            },
+                        )
+                    }
 
-                    state.error != null -> ErrorState(
-                        state = state,
-                        viewModel = viewModel,
-                        onClose = onClose,
-                    )
+                    state.error != null -> item(key = "error") {
+                        ErrorState(
+                            state = state,
+                            viewModel = viewModel,
+                            onClose = onClose,
+                        )
+                    }
 
-                    else -> WaitingCard()
+                    else -> item(key = "waiting") { WaitingCard() }
                 }
             }
         }
     }
 }
 
-@Composable
-private fun ResultContent(
+private fun LazyListScope.resultItems(
     state: TagInspectState,
     viewModel: TagInspectViewModel,
     onClose: () -> Unit,
@@ -244,25 +252,29 @@ private fun ResultContent(
     onHandOffToPm3: (String) -> Unit,
 ) {
     val identity = state.identity ?: return
-    IdentityHero(identity)
-    IdentityDetails(identity)
-    if (identity.notes.isNotEmpty()) NotesCard(identity.notes)
+    item(key = "hero") { IdentityHero(identity) }
+    item(key = "details") { IdentityDetails(identity) }
+    if (identity.notes.isNotEmpty()) {
+        item(key = "notes") { NotesCard(identity.notes) }
+    }
 
-    val pm3Cmd = remember(identity) { MagicCardDetector.suggestedPm3Command(identity) }
-    SectionCard(title = stringResource(R.string.inspect_pm3_handoff_title)) {
-        OutlinedButton(
-            onClick = { onHandOffToPm3(pm3Cmd) },
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Icon(
-                imageVector = Icons.Filled.Terminal,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-            )
-            Text(
-                text = stringResource(R.string.inspect_pm3_handoff_btn, pm3Cmd),
-                modifier = Modifier.padding(start = 8.dp),
-            )
+    item(key = "pm3_handoff") {
+        val pm3Cmd = remember(identity) { MagicCardDetector.suggestedPm3Command(identity) }
+        SectionCard(title = stringResource(R.string.inspect_pm3_handoff_title)) {
+            OutlinedButton(
+                onClick = { onHandOffToPm3(pm3Cmd) },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Terminal,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = stringResource(R.string.inspect_pm3_handoff_btn, pm3Cmd),
+                    modifier = Modifier.padding(start = 8.dp),
+                )
+            }
         }
     }
 
@@ -272,82 +284,99 @@ private fun ResultContent(
         identity.version?.storageCode in EV1_STORAGE
     val ntagOrEv1 = ev1 || identity.family == TagFamily.NTAG
     if (identity.family == TagFamily.MIFARE_CLASSIC || ntagOrEv1) {
-        WriteToolsCard(
-            classic = identity.family == TagFamily.MIFARE_CLASSIC,
-            ev1 = ev1,
-            ntagOrEv1 = ntagOrEv1,
-            uidHex = identity.uidHex,
-            onOpenCounterTool = onOpenCounterTool,
-            onOpenValueTool = onOpenValueTool,
-            onOpenType2Pwd = onOpenType2Pwd,
-        )
+        item(key = "write_tools") {
+            WriteToolsCard(
+                classic = identity.family == TagFamily.MIFARE_CLASSIC,
+                ev1 = ev1,
+                ntagOrEv1 = ntagOrEv1,
+                uidHex = identity.uidHex,
+                onOpenCounterTool = onOpenCounterTool,
+                onOpenValueTool = onOpenValueTool,
+                onOpenType2Pwd = onOpenType2Pwd,
+            )
+        }
     }
 
-    when (val details = state.details) {
-        is DesfireDetails -> DesfireCard(details, state.desfireRead, viewModel)
-        is PlusDetails -> PlusCard(details, state.plusRead, viewModel)
-        is CalypsoDetails -> CalypsoCard(details)
-        is Iso15693Details -> Iso15693Card(details)
-        is FelicaDetails -> FelicaCard(details)
-        is ApplicationDetails -> ApplicationCard(details)
-        is EmrtdDetails -> EmrtdCard(details)
-        is IsoDepDetails -> IsoDepCard(details)
-        is GenericDetails -> GenericCard(details)
-        // The page memory has its own table right below the content cards.
-        is PageMemoryDetails -> Unit
-        null -> Unit
+    val details = state.details
+    if (details != null && details !is PageMemoryDetails) {
+        item(key = "tech_details") {
+            when (details) {
+                is DesfireDetails -> DesfireCard(details, state.desfireRead, viewModel)
+                is PlusDetails -> PlusCard(details, state.plusRead, viewModel)
+                is CalypsoDetails -> CalypsoCard(details)
+                is Iso15693Details -> Iso15693Card(details)
+                is FelicaDetails -> FelicaCard(details)
+                is ApplicationDetails -> ApplicationCard(details)
+                is EmrtdDetails -> EmrtdCard(details)
+                is IsoDepDetails -> IsoDepCard(details)
+                is GenericDetails -> GenericCard(details)
+                is PageMemoryDetails -> Unit
+            }
+        }
     }
 
-    if (state.commandLog.isNotEmpty()) CommandLogCard(state.commandLog)
+    if (state.commandLog.isNotEmpty()) {
+        item(key = "command_log") { CommandLogCard(state.commandLog) }
+    }
 
     val content = state.content
     if (content != null) {
-        ContentCards(
-            content = content,
-            onCloneNdef = onCloneNdef,
-            onEmulateNdef = onEmulateNdef,
-        )
+        item(key = "content") {
+            ContentCards(
+                content = content,
+                onCloneNdef = onCloneNdef,
+                onEmulateNdef = onEmulateNdef,
+            )
+        }
     } else if (identity.dumpable) {
-        Text(
-            text = stringResource(R.string.inspect_content_unavailable),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        item(key = "content_unavailable") {
+            Text(
+                text = stringResource(R.string.inspect_content_unavailable),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 
     val pageDetails = state.details as? PageMemoryDetails
     if (pageDetails != null) {
-        MemoryCard(pageDetails.rows, rowSize = 4)
+        item(key = "page_memory") { MemoryCard(pageDetails.rows, rowSize = 4) }
     } else if (state.dump.rows.isNotEmpty()) {
-        MemoryCard(state.dump.rows, rowSize = state.dump.rowSize)
+        item(key = "dump_memory") { MemoryCard(state.dump.rows, rowSize = state.dump.rowSize) }
     }
 
     if (identity.dumpable) {
-        DumpCard(state.dump, viewModel, onOpenDumpFlow)
-        DumpRestoreNote(identity)
+        item(key = "dump_card") { DumpCard(state.dump, viewModel, onOpenDumpFlow) }
+        item(key = "dump_note") { DumpRestoreNote(identity) }
     } else {
-        Text(
-            text = stringResource(R.string.inspect_dump_unavailable),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        item(key = "dump_unavailable") {
+            Text(
+                text = stringResource(R.string.inspect_dump_unavailable),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 
-    ReportCard(state.report, viewModel)
+    item(key = "report") { ReportCard(state.report, viewModel) }
 
-    Button(onClick = viewModel::start, modifier = Modifier.fillMaxWidth()) {
-        Icon(
-            imageVector = Icons.Filled.Refresh,
-            contentDescription = null,
-            modifier = Modifier.size(18.dp),
-        )
-        Text(
-            text = stringResource(R.string.inspect_again),
-            modifier = Modifier.padding(start = 8.dp),
-        )
-    }
-    OutlinedButton(onClick = onClose, modifier = Modifier.fillMaxWidth()) {
-        Text(stringResource(R.string.inspect_close))
+    item(key = "actions") {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Button(onClick = viewModel::start, modifier = Modifier.fillMaxWidth()) {
+                Icon(
+                    imageVector = Icons.Filled.Refresh,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = stringResource(R.string.inspect_again),
+                    modifier = Modifier.padding(start = 8.dp),
+                )
+            }
+            OutlinedButton(onClick = onClose, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.inspect_close))
+            }
+        }
     }
 }
 

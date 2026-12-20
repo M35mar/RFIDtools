@@ -8,6 +8,7 @@
 
 package com.farmacia.pm3android.nfc.inspect
 
+import com.farmacia.pm3android.nfc.NfcErrorCode
 import java.security.SecureRandom
 
 /** Communication mode of a DESFire file, from GetFileSettings. */
@@ -18,7 +19,11 @@ enum class DesfireCommMode {
 }
 
 /** The card refused the key or the handshake did not verify. */
-class DesfireAuthException(message: String) : Exception(message)
+class DesfireAuthException(
+    message: String,
+    override val errorCode: com.farmacia.pm3android.nfc.NfcErrorCode? = null,
+    override val errorArgs: List<Any> = emptyList(),
+) : Exception(message), com.farmacia.pm3android.nfc.CodedNfcError
 
 class DesfireSession internal constructor(
     internal val sessionKey: ByteArray,
@@ -40,7 +45,15 @@ class DesfireSession internal constructor(
         mode: DesfireCommMode,
     ): ByteArray {
         require(mode != DesfireCommMode.ENCRYPTED) {
-            "i file cifrati non sono ancora supportati"
+            "encrypted files are not supported yet"
+        }
+        if (legacyDes && mode == DesfireCommMode.MACED) {
+            // Never silently strip a legacy DES/3DES MAC without verifying it.
+            throw DesfireException(
+                0,
+                "DESFire DES/3DES: legacy MAC verification not supported",
+                errorCode = NfcErrorCode.DESFIRE_LEGACY_MAC_UNSUPPORTED,
+            )
         }
         val useAesMac = mode == DesfireCommMode.MACED && !legacyDes
         val payload = if (useAesMac) {
@@ -57,15 +70,22 @@ class DesfireSession internal constructor(
 
         val frame = client.exchange(ins, payload)
         if (!frame.ok) {
-            throw DesfireException(frame.status, "DESFire: risposta 0x%02X".format(frame.status and 0xFF))
-        }
-        if (legacyDes && mode == DesfireCommMode.MACED) {
-            // Legacy DES/2K3DES appends 4-byte CRC/MAC on MACed reads; strip if >= 4.
-            return if (frame.data.size >= 4) frame.data.copyOfRange(0, frame.data.size - 4) else frame.data
+            val hexStatus = "0x%02X".format(frame.status and 0xFF)
+            throw DesfireException(
+                frame.status,
+                "DESFire: status $hexStatus",
+                errorCode = NfcErrorCode.DESFIRE_STATUS_ERROR,
+                errorArgs = listOf(hexStatus),
+            )
         }
         if (!useAesMac) return frame.data
         if (frame.data.size < MAC_LENGTH) {
-            throw DesfireException(0, "DESFire: MAC di risposta di ${frame.data.size} byte")
+            throw DesfireException(
+                0,
+                "DESFire: response MAC too short (${frame.data.size} bytes)",
+                errorCode = NfcErrorCode.DESFIRE_MAC_SHORT,
+                errorArgs = listOf(frame.data.size),
+            )
         }
 
         val body = frame.data.copyOfRange(0, frame.data.size - MAC_LENGTH)
@@ -77,7 +97,11 @@ class DesfireSession internal constructor(
         )
         iv = expected.iv
         if (!expected.mac.copyOf(MAC_LENGTH).contentEquals(received)) {
-            throw DesfireException(0, "DESFire: MAC della risposta non valido")
+            throw DesfireException(
+                0,
+                "DESFire: invalid response MAC",
+                errorCode = NfcErrorCode.DESFIRE_MAC_INVALID,
+            )
         }
         return body
     }
@@ -107,22 +131,31 @@ class DesfireSession internal constructor(
             randomSource: () -> ByteArray = { ByteArray(DesfireCrypto.BLOCK).also(RANDOM::nextBytes) },
         ): DesfireSession {
             if (key.size == 8) {
-                return authenticateDes(client, keyNo, key + key)
+                return authenticateDes(client, keyNo, key + key, singleDes = true, randomSource = randomSource)
             }
-            require(key.size == DesfireCrypto.BLOCK) { "la chiave deve essere di 8 o 16 byte" }
+            require(key.size == DesfireCrypto.BLOCK) { "key must be 8 or 16 bytes" }
 
             val first = client.exchange(AUTH_AES, byteArrayOf(keyNo.toByte()))
             if (!first.additional || first.data.size != DesfireCrypto.BLOCK) {
-                if (first.authError) throw DesfireAuthException("DESFire: chiave rifiutata")
+                if (first.authError) {
+                    throw DesfireAuthException(
+                        "DESFire: key rejected",
+                        errorCode = NfcErrorCode.DESFIRE_KEY_REJECTED,
+                    )
+                }
                 // Card may be configured for 2K3DES instead of AES on this application:
-                return authenticateDes(client, keyNo, key)
+                val singleDes = key.copyOfRange(0, 8).contentEquals(key.copyOfRange(8, 16))
+                return authenticateDes(client, keyNo, key, singleDes = singleDes, randomSource = randomSource)
             }
 
             val encRndB = first.data
             val rndB = DesfireCrypto.aesDecryptCbc(key, ZERO, encRndB)
             val rndA = randomSource()
             if (rndA.size != DesfireCrypto.BLOCK) {
-                throw DesfireAuthException("DESFire: RndA di lunghezza errata")
+                throw DesfireAuthException(
+                    "DESFire: invalid RndA length",
+                    errorCode = NfcErrorCode.DESFIRE_RNDA_LENGTH,
+                )
             }
 
             val encBoth = DesfireCrypto.aesEncryptCbc(
@@ -132,16 +165,25 @@ class DesfireSession internal constructor(
             )
             val second = client.exchange(ADDITIONAL_FRAME, encBoth)
             if (second.authError) {
-                throw DesfireAuthException("DESFire: chiave rifiutata")
+                throw DesfireAuthException(
+                    "DESFire: key rejected",
+                    errorCode = NfcErrorCode.DESFIRE_KEY_REJECTED,
+                )
             }
             if (!second.ok || second.data.size != DesfireCrypto.BLOCK) {
-                throw DesfireAuthException("DESFire: verifica del lettore fallita")
+                throw DesfireAuthException(
+                    "DESFire: reader verification failed",
+                    errorCode = NfcErrorCode.DESFIRE_VERIFY_FAILED,
+                )
             }
 
             val ivAfter = encBoth.copyOfRange(DesfireCrypto.BLOCK, DesfireCrypto.BLOCK * 2)
             val expected = DesfireCrypto.aesDecryptCbc(key, ivAfter, second.data)
             if (!expected.contentEquals(DesfireCrypto.rotateLeft(rndA))) {
-                throw DesfireAuthException("DESFire: il tag non ha confermato la chiave")
+                throw DesfireAuthException(
+                    "DESFire: tag did not confirm key",
+                    errorCode = NfcErrorCode.DESFIRE_TAG_NO_CONFIRM,
+                )
             }
 
             val sessionKey = rndA.copyOfRange(0, 4) +
@@ -155,20 +197,26 @@ class DesfireSession internal constructor(
             client: DesfireClient,
             keyNo: Int,
             key16: ByteArray,
+            singleDes: Boolean,
+            randomSource: () -> ByteArray,
         ): DesfireSession {
             // Try ISO 2K3DES (0x1A) first, then native DESFire 0x0A.
             val isoFirst = client.exchange(AUTH_ISO_3DES, byteArrayOf(keyNo.toByte()))
             val useIso = isoFirst.additional && isoFirst.data.size == 8
             val first = if (useIso) isoFirst else client.exchange(AUTH_LEGACY, byteArrayOf(keyNo.toByte()))
             if (!first.additional || first.data.size != 8) {
-                throw DesfireAuthException("DESFire DES/3DES: chiave rifiutata")
+                throw DesfireAuthException(
+                    "DESFire DES/3DES: key rejected",
+                    errorCode = NfcErrorCode.DESFIRE_KEY_REJECTED,
+                )
             }
             val key24 = key16 + key16.copyOfRange(0, 8)
             val cipher = javax.crypto.Cipher.getInstance("DESede/CBC/NoPadding")
             val spec = javax.crypto.spec.SecretKeySpec(key24, "DESede")
             cipher.init(javax.crypto.Cipher.DECRYPT_MODE, spec, javax.crypto.spec.IvParameterSpec(ZERO_8))
             val rndB = cipher.doFinal(first.data)
-            val rndA = ByteArray(8).also(RANDOM::nextBytes)
+            val rndARaw = randomSource()
+            val rndA = if (rndARaw.size >= 8) rndARaw.copyOf(8) else ByteArray(8).also(RANDOM::nextBytes)
             val rndBRot = rndB.copyOfRange(1, 8) + rndB[0]
 
             val encBoth = if (useIso) {
@@ -184,11 +232,38 @@ class DesfireSession internal constructor(
             }
 
             val second = client.exchange(ADDITIONAL_FRAME, encBoth)
-            if (!second.ok || second.data.size != 8) {
-                throw DesfireAuthException("DESFire DES/3DES: verifica fallita")
+            if (second.authError) {
+                throw DesfireAuthException(
+                    "DESFire DES/3DES: key rejected",
+                    errorCode = NfcErrorCode.DESFIRE_KEY_REJECTED,
+                )
             }
-            val sessionKey = rndA.copyOfRange(0, 4) + rndB.copyOfRange(0, 4) +
-                rndA.copyOfRange(4, 8) + rndB.copyOfRange(4, 8)
+            if (!second.ok || second.data.size != 8) {
+                throw DesfireAuthException(
+                    "DESFire DES/3DES: verification failed",
+                    errorCode = NfcErrorCode.DESFIRE_VERIFY_FAILED,
+                )
+            }
+
+            // Mutual authentication: verify RndA' returned by the card.
+            val verifyIv = if (useIso) encBoth.copyOfRange(8, 16) else ZERO_8
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, spec, javax.crypto.spec.IvParameterSpec(verifyIv))
+            val rndAPrime = cipher.doFinal(second.data)
+            val expectedRndA = rndA.copyOfRange(1, 8) + rndA[0]
+            if (!rndAPrime.contentEquals(expectedRndA)) {
+                throw DesfireAuthException(
+                    "DESFire DES/3DES: tag did not confirm key",
+                    errorCode = NfcErrorCode.DESFIRE_TAG_NO_CONFIRM,
+                )
+            }
+
+            val sessionKey = if (singleDes) {
+                val half = rndA.copyOfRange(0, 4) + rndB.copyOfRange(0, 4)
+                half + half
+            } else {
+                rndA.copyOfRange(0, 4) + rndB.copyOfRange(0, 4) +
+                    rndA.copyOfRange(4, 8) + rndB.copyOfRange(4, 8)
+            }
             return DesfireSession(sessionKey, ZERO_8, legacyDes = true)
         }
     }

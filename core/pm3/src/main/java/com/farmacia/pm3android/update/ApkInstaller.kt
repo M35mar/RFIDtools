@@ -16,6 +16,7 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import java.io.File
 import java.security.MessageDigest
+import java.util.Locale
 
 object ApkInstaller {
 
@@ -48,16 +49,35 @@ object ApkInstaller {
         if (installed != null) {
             val archiveCode = versionCodeOf(archive)
             val installedCode = versionCodeOf(installed)
-            if (archiveCode in 1 until installedCode) return Rejection.NOT_NEWER
+            if (!isNewerVersionCode(archiveCode, installedCode)) return Rejection.NOT_NEWER
         }
 
-        val archiveCert = signerDigest(archive)
-        val installedCert = installed?.let(::signerDigest)
-        if (archiveCert == null || installedCert == null || archiveCert != installedCert) {
+        val archiveCerts = signerDigests(archive)
+        val installedCerts = installed?.let(::signerDigests)
+        if (!signersMatch(archiveCerts, installedCerts)) {
             return Rejection.SIGNATURE_MISMATCH
         }
         return null
     }
+
+    internal fun isNewerVersionCode(archiveCode: Long, installedCode: Long): Boolean =
+        archiveCode > installedCode
+
+    internal fun digestSigners(certs: List<ByteArray>): Set<String>? {
+        if (certs.isEmpty()) return null
+        val digest = MessageDigest.getInstance("SHA-256")
+        return certs.mapTo(linkedSetOf()) { cert ->
+            digest.reset()
+            digest.digest(cert).joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 0xFF) }
+        }
+    }
+
+    internal fun signersMatch(
+        archiveDigests: Set<String>?,
+        installedDigests: Set<String>?,
+    ): Boolean = !archiveDigests.isNullOrEmpty() &&
+        !installedDigests.isNullOrEmpty() &&
+        archiveDigests == installedDigests
 
     private fun versionCodeOf(info: PackageInfo): Long =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -67,17 +87,15 @@ object ApkInstaller {
             info.versionCode.toLong()
         }
 
-    private fun signerDigest(info: PackageInfo): String? {
+    private fun signerDigests(info: PackageInfo): Set<String>? {
         val signers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             info.signingInfo?.apkContentsSigners
         } else {
             @Suppress("DEPRECATION")
             info.signatures
         }
-        val cert = signers?.firstOrNull()?.toByteArray() ?: return null
-        return MessageDigest.getInstance("SHA-256")
-            .digest(cert)
-            .joinToString("") { "%02x".format(it) }
+        if (signers.isNullOrEmpty()) return null
+        return digestSigners(signers.map { it.toByteArray() })
     }
 
     /**

@@ -83,12 +83,35 @@ class MfuRestorerTest {
         val report = MfuRestorer(tag).restore(dump)
 
         assertEquals(listOf(5, 40, 39, 37, 38), tag.writes)
-        assertEquals(StepStatus.WRITTEN, report.step(39).status)
-        assertEquals(StepStatus.WRITTEN, report.step(40).status)
+        assertEquals(StepStatus.VERIFIED, report.step(39).status)
+        assertEquals(StepStatus.VERIFIED, report.step(40).status)
         // The read-back uses the password that was just written.
         assertEquals(StepStatus.VERIFIED, report.step(37).status)
         assertEquals(StepStatus.VERIFIED, report.step(38).status)
         assertEquals(StepStatus.VERIFIED, report.step(5).status)
+    }
+
+    @Test
+    fun `spurious ack on password page blocks configuration and marks pwd failed`() {
+        val tag = FakeEv1(factoryPages(41), silentDropWrites = setOf(39))
+        val dump = ev1Dump {
+            it[5] = byteArrayOf(0x11, 0x22, 0x33, 0x44)
+            it[37] = byteArrayOf(0x04, 0x00, 0x00, 0x00) // AUTH0 = 4
+            it[38] = byteArrayOf(0x00, 0x05, 0x00, 0x00)
+            it[39] = byteArrayOf(0x11, 0x22, 0x33, 0x44) // PWD
+            it[40] = byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0x00, 0x00) // PACK
+        }
+
+        val report = MfuRestorer(tag).restore(dump)
+
+        assertFalse(tag.writes.contains(37))
+        assertFalse(tag.writes.contains(38))
+        assertEquals(StepStatus.FAILED, report.step(39).status)
+        assertEquals(StepNote.VERIFY_FAILED, report.step(39).note)
+        assertEquals(StepStatus.SKIPPED, report.step(37).status)
+        assertEquals(StepNote.PASSWORD_FAILED, report.step(37).note)
+        assertEquals(StepStatus.SKIPPED, report.step(38).status)
+        assertEquals(StepNote.PASSWORD_FAILED, report.step(38).note)
     }
 
     @Test
@@ -253,6 +276,8 @@ private class FakeEv1(
     private val authFrom: Int = Int.MAX_VALUE,
     /** Pages whose WRITE is refused, to exercise the failure paths. */
     private val refuseWrites: Set<Int> = emptySet(),
+    /** Pages that return a spurious ACK without persisting the write. */
+    private val silentDropWrites: Set<Int> = emptySet(),
 ) : UltralightTransport {
 
     val writes = mutableListOf<Int>()
@@ -284,6 +309,7 @@ private class FakeEv1(
         if (page in refuseWrites) throw IOException("WRITE $page refused")
         if (page >= pages.size) throw IOException("WRITE $page past the last page")
         if (page >= authFrom && !authenticated) throw IOException("WRITE $page needs PWD_AUTH")
+        if (page in silentDropWrites) return byteArrayOf(0x0A)
         pages[page] = data.copyOf()
         writes += page
         // PWD and PACK take effect immediately, as on the real tag.

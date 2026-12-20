@@ -91,8 +91,10 @@ fun NdefWriterScreen(
     val accents = MaterialTheme.pm3Accents
     val chrome = MaterialTheme.pm3Chrome
 
-    BackHandler(enabled = !state.busy) {
-        if (state.stage == NdefWriteStage.EDIT) onClose() else viewModel.backToEdit()
+    BackHandler(enabled = true) {
+        if (!state.busy) {
+            if (state.stage == NdefWriteStage.EDIT) onClose() else viewModel.backToEdit()
+        }
     }
 
     DisposableEffect(lifecycleOwner, session) {
@@ -390,6 +392,20 @@ fun NdefWriterScreen(
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
                             Text(stringResource(R.string.uid_working_body))
+                        }
+                    }
+
+                    NdefWriteStage.WAITING_VERIFY -> SectionCard(
+                        title = stringResource(R.string.ndef_writer_verify_title),
+                        icon = Icons.Filled.Nfc,
+                        accent = accents.lf,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.ndef_writer_verify_body),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        OutlinedButton(onClick = viewModel::backToEdit) {
+                            Text(stringResource(R.string.action_cancel))
                         }
                     }
 

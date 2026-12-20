@@ -90,12 +90,22 @@ class Type2PasswordTool(private val transport: UltralightTransport) {
             transport.transceive(byteArrayOf(CMD_GET_VERSION.toByte())).takeIf { it.size >= 8 }
         } catch (_: IOException) {
             null
-        } ?: throw TagUnusableException("Il tag non supporta GET_VERSION (serve NTAG21x o Ultralight EV1)")
+        } ?: throw TagUnusableException(
+            "Tag does not support GET_VERSION (NTAG21x or Ultralight EV1 required)",
+            errorCode = NfcErrorCode.T2_NO_GET_VERSION,
+        )
 
         val info = VersionInfo.parse(rawVersion)
-            ?: throw TagUnusableException("Risposta GET_VERSION non riconosciuta")
+            ?: throw TagUnusableException(
+                "Unrecognized GET_VERSION response",
+                errorCode = NfcErrorCode.T2_UNKNOWN_VERSION,
+            )
         val totalPages = info.pageCount
-            ?: throw TagUnusableException("Taglia memoria sconosciuta per ${info.productName}")
+            ?: throw TagUnusableException(
+                "Unknown memory size for ${info.productName}",
+                errorCode = NfcErrorCode.T2_UNKNOWN_SIZE,
+                errorArgs = listOf(info.productName),
+            )
         val layout = MfuLayout(totalPages)
 
         // Try reading CFG0..CFG1 before auth to inspect CFGLCK / AUTHLIM.
@@ -103,12 +113,19 @@ class Type2PasswordTool(private val transport: UltralightTransport) {
         if (cfgChunk != null) {
             val access = cfgChunk[4].toInt() and 0xFF
             if ((access and ACCESS_CFGLCK) != 0) {
-                throw TagUnusableException("Configurazione bloccata permanentemente (CFGLCK=1)")
+                throw TagUnusableException(
+                    "Configuration permanently locked (CFGLCK=1)",
+                    errorCode = NfcErrorCode.T2_CFGLCK,
+                )
             }
             val auth0Now = cfgChunk[3].toInt() and 0xFF
             val authLim = access and 0x07
             if (auth0Now < totalPages && currentPassword == null && authLim in 1..7) {
-                throw TagAuthException("Tag protetto con limite tentativi ($authLim): inserisci la password attuale")
+                throw TagAuthException(
+                    "Protected tag with attempt limit ($authLim): enter current password",
+                    errorCode = NfcErrorCode.T2_AUTHLIM_NEED_PWD,
+                    errorArgs = listOf(authLim),
+                )
             }
         }
 
@@ -124,11 +141,17 @@ class Type2PasswordTool(private val transport: UltralightTransport) {
         }
 
         cfgChunk = tryRead4(layout.cfg0)
-            ?: throw TagAuthException("Password attuale mancante o rifiutata dal tag")
+            ?: throw TagAuthException(
+                "Current password missing or rejected by tag",
+                errorCode = NfcErrorCode.T2_PWD_MISSING_OR_REJECTED,
+            )
         val currentCfg0 = cfgChunk.copyOfRange(0, 4)
         val currentCfg1 = cfgChunk.copyOfRange(4, 8)
         if ((currentCfg1[0].toInt() and ACCESS_CFGLCK) != 0) {
-            throw TagUnusableException("Configurazione bloccata permanentemente (CFGLCK=1)")
+            throw TagUnusableException(
+                "Configuration permanently locked (CFGLCK=1)",
+                errorCode = NfcErrorCode.T2_CFGLCK,
+            )
         }
 
         val targetAuth0: Int
@@ -156,9 +179,26 @@ class Type2PasswordTool(private val transport: UltralightTransport) {
             }
         }
 
-        // Safe write order: PACK -> PWD -> CFG0 (AUTH0) -> CFG1 (ACCESS), never setting CFGLCK.
+        // Safe write order: PACK -> PWD -> verify PWD_AUTH(targetPwd) == targetPack -> CFG0 -> CFG1,
+        // never setting CFGLCK.
+        val targetPack = targetPackPage.copyOf(2)
         writePageChecked(layout.packPage, targetPackPage)
         writePageChecked(layout.pwdPage, targetPwd)
+
+        // Android's NFC stack frequently strips the 4-bit ACK (0x0A) on WRITE,
+        // so PWD_AUTH is the only reliable proof that the new password and PACK
+        // actually took effect BEFORE touching CFG0/CFG1.
+        val verifiedPack = tryAuthPack(targetPwd)
+            ?: throw NfcIoException(
+                "PWD_AUTH verification with new password failed: CFG0/CFG1 unchanged",
+                errorCode = NfcErrorCode.T2_PWD_AUTH_VERIFY_FAILED,
+            )
+        if (!verifiedPack.contentEquals(targetPack)) {
+            throw NfcIoException(
+                "Tag PACK does not match written PACK: CFG0/CFG1 unchanged",
+                errorCode = NfcErrorCode.T2_PACK_MISMATCH,
+            )
+        }
 
         val nextCfg0 = currentCfg0.copyOf().apply { this[3] = targetAuth0.toByte() }
         val nextCfg1 = currentCfg1.copyOf().apply { this[0] = targetAccess.toByte() }
@@ -167,14 +207,25 @@ class Type2PasswordTool(private val transport: UltralightTransport) {
 
         // Re-authenticate with targetPwd if needed and read back CFG0/CFG1 to verify!
         if (targetAuth0 <= layout.cfg0) {
-            tryAuth(targetPwd)
+            val packAfter = tryAuthPack(targetPwd)
+            if (packAfter == null || !packAfter.contentEquals(targetPack)) {
+                rollbackConfig(layout, currentCfg0, currentCfg1)
+                throw NfcIoException(
+                    "Re-authentication after writing CFG0/CFG1 failed",
+                    errorCode = NfcErrorCode.T2_REAUTH_FAILED,
+                )
+            }
         }
         val after = tryRead4(layout.cfg0)
-            ?: throw IOException("Impossibile rileggere CFG0/CFG1 per verifica")
-        val verified = after.copyOfRange(0, 4).contentEquals(nextCfg0) &&
+        val verified = after != null &&
+            after.copyOfRange(0, 4).contentEquals(nextCfg0) &&
             after.copyOfRange(4, 8).contentEquals(nextCfg1)
         if (!verified) {
-            throw IOException("Verifica di rilettura fallita su CFG0/CFG1")
+            rollbackConfig(layout, currentCfg0, currentCfg1)
+            throw NfcIoException(
+                "Read-back verification failed on CFG0/CFG1",
+                errorCode = NfcErrorCode.T2_READBACK_FAILED,
+            )
         }
 
         return Type2PwdResult(
@@ -193,17 +244,28 @@ class Type2PasswordTool(private val transport: UltralightTransport) {
         null
     }
 
-    private fun tryAuth(pwd: ByteArray): Boolean = try {
+    private fun tryAuth(pwd: ByteArray): Boolean = tryAuthPack(pwd) != null
+
+    private fun tryAuthPack(pwd: ByteArray): ByteArray? = try {
         val r = transport.transceive(byteArrayOf(CMD_PWD_AUTH.toByte()) + pwd)
-        r.size >= 2
+        if (r.size >= 2) r.copyOfRange(0, 2) else null
     } catch (_: IOException) {
-        false
+        null
+    }
+
+    private fun rollbackConfig(layout: MfuLayout, cfg0: ByteArray, cfg1: ByteArray) {
+        runCatching { writePageChecked(layout.cfg0, cfg0) }
+        runCatching { writePageChecked(layout.cfg1, cfg1) }
     }
 
     private fun writePageChecked(page: Int, data: ByteArray) {
         val resp = transport.transceive(byteArrayOf(CMD_WRITE.toByte(), page.toByte()) + data.copyOf(4))
         if (resp.isNotEmpty() && (resp[0].toInt() and 0xFF) != ACK) {
-            throw TagAuthException("Scrittura rifiutata alla pagina $page (serve autenticazione password)")
+            throw TagAuthException(
+                "Write rejected at page $page (password authentication required)",
+                errorCode = NfcErrorCode.T2_WRITE_REJECTED,
+                errorArgs = listOf(page),
+            )
         }
     }
 }

@@ -63,8 +63,18 @@ class MfcRestorer(private val transport: ClassicTransport) {
             authenticate = { sector, key, keyA ->
                 tryAuthenticate(sector, Session(key, keyA))
             },
+            abort = { abortNow(abort) },
         ) { sector ->
             progress?.onProgress(sector + 1, progressTotal)
+        }
+        if (aborted) {
+            return RestoreReport(
+                dumpName = dump.name,
+                tagLabel = dump.size.label,
+                steps = emptyList(),
+                durationMs = System.currentTimeMillis() - started,
+                aborted = true,
+            )
         }
 
         val unopened = (0 until dump.size.sectors).filter { it !in keyMap }
@@ -84,8 +94,9 @@ class MfcRestorer(private val transport: ClassicTransport) {
             progress?.onProgress(dump.size.sectors + done, progressTotal)
         }
 
-        for (sector in 0 until dump.size.sectors) {
-            if (abortNow(abort)) break
+        try {
+            for (sector in 0 until dump.size.sectors) {
+                if (abortNow(abort)) break
             val keys = keyMap.getValue(sector)
             val first = MfcGeometry.firstBlockOfSector(sector)
             val count = MfcGeometry.blocksInSector(sector)
@@ -164,6 +175,23 @@ class MfcRestorer(private val transport: ClassicTransport) {
                     ),
                 )
             }
+            }
+        } catch (unusable: TagUnusableException) {
+            val completed = steps.filterNotNull().sortedBy { it.index }
+            if (completed.isNotEmpty() && unusable.partialReport == null) {
+                throw TagUnusableException(
+                    message = unusable.message ?: "tag lost",
+                    cause = unusable.cause ?: unusable,
+                    partialReport = RestoreReport(
+                        dumpName = dump.name,
+                        tagLabel = dump.size.label,
+                        steps = completed,
+                        durationMs = System.currentTimeMillis() - started,
+                        aborted = true,
+                    ),
+                )
+            }
+            throw unusable
         }
 
         return RestoreReport(
@@ -410,22 +438,23 @@ class MfcRestorer(private val transport: ClassicTransport) {
             return StepResult(trailerIndex, StepStatus.FAILED, StepNote.WRITE_FAILED)
         }
 
-        // Re-authenticating with a key we just wrote is the only way to confirm
-        // the trailer took effect. A transient re-auth failure must not hide a
-        // trailer that was in fact written, so fall back to reading it back
-        // with the planned keys before reporting a failure.
-        if (reauthenticate(sector, payload) != null) {
-            return StepResult(trailerIndex, StepStatus.VERIFIED, planned.note)
-        }
-        val newKeys = SectorKeys(
-            payload.copyOfRange(0, 6),
-            payload.copyOfRange(10, 16),
-        )
+        // Always verify both the new keys AND the written access bits (bytes 6..9):
+        // re-authenticating alone would miss a silently dropped ACL update when
+        // the old and new Key A happen to be identical.
+        val plannedKeyA = payload.copyOfRange(0, 6)
+        val plannedAccess = payload.copyOfRange(6, 10)
+        val plannedKeyB = payload.copyOfRange(10, 16)
+        val newKeys = SectorKeys(plannedKeyA, plannedKeyB)
         val readBack = readWithKeys(sector, trailerIndex, newKeys)
-        val matches = readBack != null &&
-            readBack.copyOfRange(6, 10).contentEquals(payload.copyOfRange(6, 10)) &&
-            readBack.copyOfRange(10, 16).contentEquals(payload.copyOfRange(10, 16))
-        return if (matches) {
+        val accessMatches = readBack != null &&
+            readBack.copyOfRange(6, 10).contentEquals(plannedAccess)
+        val keyBMatches = when {
+            readBack == null -> false
+            MfcAccess.isKeyBReadable(plannedAccess) ->
+                readBack.copyOfRange(10, 16).contentEquals(plannedKeyB)
+            else -> tryAuthenticate(sector, Session(plannedKeyB, keyA = false))
+        }
+        return if (accessMatches && keyBMatches) {
             StepResult(trailerIndex, StepStatus.VERIFIED, planned.note)
         } else {
             StepResult(trailerIndex, StepStatus.FAILED, StepNote.VERIFY_FAILED)
@@ -473,20 +502,6 @@ class MfcRestorer(private val transport: ClassicTransport) {
         val keyBSame = current != null &&
             current.copyOfRange(10, 16).contentEquals(planned.copyOfRange(10, 16))
         return accessSame && keyASame && keyBSame
-    }
-
-    private fun reauthenticate(sector: Int, trailer: ByteArray): Session? {
-        val keyABytes = trailer.copyOfRange(0, 6)
-        if (keyABytes.any { it != 0.toByte() }) {
-            val keyA = Session(keyABytes, true)
-            if (tryAuthenticate(sector, keyA)) return keyA
-        }
-        val keyBBytes = trailer.copyOfRange(10, 16)
-        if (keyBBytes.any { it != 0.toByte() }) {
-            val keyB = Session(keyBBytes, false)
-            if (tryAuthenticate(sector, keyB)) return keyB
-        }
-        return null
     }
 
     // A tag that was taken away is not an authentication or write error: the

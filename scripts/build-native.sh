@@ -18,10 +18,11 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC_DIR="$REPO_ROOT/core/pm3/src/main/cpp"
+PM3_STAGE_DIR="${PM3_STAGE_DIR:-$REPO_ROOT/core/pm3/build/pm3-src}"
 BUILD_DIR="$REPO_ROOT/core/pm3/build/native"
-OUT_DIR="$REPO_ROOT/core/pm3/src/main/jniLibs/arm64-v8a"
+OUT_DIR="$REPO_ROOT/core/pm3/build/generated/jniLibs/arm64-v8a"
 
-"$REPO_ROOT/scripts/prepare-pm3.sh"
+PM3_STAGE_DIR="$PM3_STAGE_DIR" "$REPO_ROOT/scripts/prepare-pm3.sh"
 
 SDK="${ANDROID_SDK:-${ANDROID_SDK_ROOT:-}}"
 if [[ -z "$SDK" && -f "$REPO_ROOT/local.properties" ]]; then
@@ -62,11 +63,17 @@ if [[ -n "${ANDROID_NDK:-}" ]]; then
 else
     SDK="${SDK:?ANDROID_SDK or ANDROID_SDK_ROOT must be set (or set ANDROID_NDK)}"
     NDK="$SDK/ndk/$NDK_VERSION"
-    if [[ ! -f "$NDK/build/cmake/android.toolchain.cmake" && -d "$SDK/ndk" ]]; then
-        NDK_CANDIDATE="$(ls -1 "$SDK/ndk" | sort -V | tail -n1)"
-        if [[ -n "$NDK_CANDIDATE" && -f "$SDK/ndk/$NDK_CANDIDATE/build/cmake/android.toolchain.cmake" ]]; then
-            NDK="$SDK/ndk/$NDK_CANDIDATE"
-            NDK_VERSION="$NDK_CANDIDATE"
+    if [[ ! -f "$NDK/build/cmake/android.toolchain.cmake" ]]; then
+        if [[ "${ALLOW_FALLBACK_NDK:-0}" == "1" && -d "$SDK/ndk" ]]; then
+            NDK_CANDIDATE="$(ls -1 "$SDK/ndk" | sort -V | tail -n1)"
+            if [[ -n "$NDK_CANDIDATE" && -f "$SDK/ndk/$NDK_CANDIDATE/build/cmake/android.toolchain.cmake" ]]; then
+                echo "WARNING: pinned NDK $NDK_VERSION missing; falling back to $NDK_CANDIDATE (ALLOW_FALLBACK_NDK=1)" >&2
+                NDK="$SDK/ndk/$NDK_CANDIDATE"
+                NDK_VERSION="$NDK_CANDIDATE"
+            fi
+        else
+            echo "Pinned NDK $NDK_VERSION not found at $NDK. Install ndk;$NDK_VERSION or set ALLOW_FALLBACK_NDK=1." >&2
+            exit 1
         fi
     fi
 fi
@@ -99,6 +106,7 @@ mkdir -p "$BUILD_DIR"
 # that would turn every build into a full rebuild of the client and its
 # external projects.
 "$CMAKE" -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja \
+    -DPM3_SRC="$PM3_STAGE_DIR" \
     -DCMAKE_MAKE_PROGRAM="$NINJA" \
     -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI=arm64-v8a \
@@ -121,6 +129,8 @@ echo ">> client library"
 "$CMAKE" --build "$BUILD_DIR" --target pm3rrg_rdv4 -j4
 
 echo ">> install into jniLibs"
+# Remove legacy in-tree copy if left over from older checkouts so AGP does not see duplicates.
+rm -f "$REPO_ROOT/core/pm3/src/main/jniLibs/arm64-v8a/libpm3android.so"
 mkdir -p "$OUT_DIR"
 cp -f "$BUILD_DIR/pm3client/libpm3android.so" "$OUT_DIR/libpm3android.so"
 ls -lh "$OUT_DIR/libpm3android.so"

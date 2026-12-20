@@ -7,8 +7,10 @@
 package com.farmacia.pm3android.data
 
 import android.content.Context
+import com.farmacia.pm3android.R
 import com.farmacia.pm3android.pm3.Pm3Resources
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.util.Locale
 
@@ -128,7 +130,20 @@ object Pm3ScriptStore {
             // copy later would remove that built-in command.
             val destination = uniqueTarget(context, directory, safeName, language)
             try {
-                destination.outputStream().use { sink -> source.copyTo(sink) }
+                destination.outputStream().buffered().use { sink ->
+                    StreamCopy.copyLimited(
+                        source = source,
+                        sink = sink,
+                        maxBytes = StreamCopy.MAX_KEY_OR_SCRIPT_BYTES,
+                    ) {
+                        IOException(
+                            context.getString(
+                                R.string.error_file_too_large,
+                                (StreamCopy.MAX_KEY_OR_SCRIPT_BYTES / (1024 * 1024)).toInt(),
+                            ),
+                        )
+                    }
+                }
             } catch (t: Throwable) {
                 destination.delete()
                 throw t

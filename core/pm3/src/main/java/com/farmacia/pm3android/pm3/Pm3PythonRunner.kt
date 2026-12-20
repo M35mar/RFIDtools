@@ -43,7 +43,7 @@ object Pm3PythonRunner {
      */
     @Synchronized
     fun resetStop() {
-        Pm3Native.stopRequested = false
+        Pm3Native.resetStop()
     }
 
     /**
@@ -64,7 +64,16 @@ object Pm3PythonRunner {
             Python.start(AndroidPlatform(context.applicationContext))
         }
         val module = Python.getInstance().getModule("pm3_runner")
-        val sink = onChunk?.let { Pm3StreamSink(it) }
-        return module.callAttr("run_script", script.absolutePath, arguments, sink).toString()
+        if (onChunk != null) {
+            val sink = Pm3StreamSink(onChunk)
+            return module.callAttr("run_script", script.absolutePath, arguments, sink).toString()
+        }
+        // Always pass a sink even when the caller wants buffered output, so
+        // pm3_runner.py still installs the cooperative stop hook.
+        val captured = StringBuilder()
+        val sink = Pm3StreamSink { captured.append(it) }
+        val tail = module.callAttr("run_script", script.absolutePath, arguments, sink).toString()
+        if (tail.isNotEmpty()) captured.append(tail)
+        return captured.toString()
     }
 }

@@ -4,10 +4,13 @@ package com.farmacia.pm3android.pm3
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 class BleByteBufferTest {
@@ -87,5 +90,42 @@ class BleByteBufferTest {
 
         output.close()
         assertEquals(-1, input.read())
+    }
+
+    @Test
+    fun `offer overflow wakes a blocked read with IOException`() {
+        val buffer = BleByteBuffer(capacityBytes = 8)
+        val started = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>(null)
+        val reader = thread {
+            started.countDown()
+            try {
+                buffer.read(ByteArray(4), 0, 4)
+            } catch (t: Throwable) {
+                failure.set(t)
+            }
+        }
+        started.await()
+        // Wait briefly so the reader enters notEmpty.await().
+        Thread.sleep(40)
+
+        assertFalse(buffer.offer(ByteArray(16)))
+        assertTrue(buffer.overflowed)
+
+        reader.join(2_000)
+        assertFalse(reader.isAlive)
+        assertTrue(failure.get() is IOException)
+    }
+
+    @Test
+    fun `offer overflow after queued data causes subsequent read to fail with IOException`() {
+        val buffer = BleByteBuffer(capacityBytes = 8)
+        assertTrue(buffer.offer(byteArrayOf(1, 2, 3, 4)))
+        assertFalse(buffer.offer(ByteArray(8)))
+        assertTrue(buffer.overflowed)
+
+        assertThrows(IOException::class.java) {
+            buffer.read(ByteArray(4), 0, 4)
+        }
     }
 }

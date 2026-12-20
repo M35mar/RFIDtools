@@ -229,7 +229,7 @@ class Type2PasswordViewModel(application: Application) : AndroidViewModel(applic
             } catch (t: Throwable) {
                 stateFlow.value = stateFlow.value.copy(
                     stage = Type2PwdStage.ERROR,
-                    error = t.message ?: t.javaClass.simpleName,
+                    error = com.farmacia.pm3android.nfc.NfcErrorFormatter.format(getApplication(), t),
                 )
             }
         }
@@ -250,8 +250,10 @@ fun Type2PasswordScreen(
     val accents = MaterialTheme.pm3Accents
     val chrome = MaterialTheme.pm3Chrome
 
-    BackHandler(enabled = !state.busy) {
-        if (state.stage == Type2PwdStage.EDIT) onClose() else viewModel.backToEdit()
+    BackHandler(enabled = true) {
+        if (!state.busy) {
+            if (state.stage == Type2PwdStage.EDIT) onClose() else viewModel.backToEdit()
+        }
     }
 
     DisposableEffect(lifecycleOwner, session) {
@@ -326,7 +328,7 @@ fun Type2PasswordScreen(
                                 onValueChange = viewModel::setCurrentPwd,
                                 modifier = Modifier.fillMaxWidth(),
                                 label = { Text(stringResource(R.string.t2pwd_current_label)) },
-                                placeholder = { Text("FFFFFFFF (opzionale se aperto)") },
+                                placeholder = { Text(stringResource(R.string.t2pwd_current_placeholder)) },
                                 textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                                 singleLine = true,
                             )
@@ -345,7 +347,7 @@ fun Type2PasswordScreen(
                                         value = state.newPackHex,
                                         onValueChange = viewModel::setNewPack,
                                         modifier = Modifier.weight(1f),
-                                        label = { Text("PACK (4 hex)") },
+                                        label = { Text(stringResource(R.string.t2pwd_pack_label)) },
                                         textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                                         singleLine = true,
                                     )
@@ -353,7 +355,7 @@ fun Type2PasswordScreen(
                                         value = state.startPageText,
                                         onValueChange = viewModel::setStartPage,
                                         modifier = Modifier.weight(1f),
-                                        label = { Text("AUTH0 page") },
+                                        label = { Text(stringResource(R.string.t2pwd_auth0_label)) },
                                         singleLine = true,
                                     )
                                 }

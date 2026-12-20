@@ -43,14 +43,21 @@ internal object MfcKeyMap {
 
     private const val KEY_BYTES = 6
 
-    /** Every usable six-byte key, deduplicated, in the order given. */
-    fun flatten(vararg sources: List<ByteArray>): List<ByteArray> {
+    /**
+     * Every usable six-byte key, deduplicated, in the order given.
+     * Real all-zero keys (`000000000000`) are kept when [allowZeroKey] is true
+     * (explicit dictionaries/key files); set false only for masked dump bytes.
+     */
+    fun flatten(
+        vararg sources: List<ByteArray>,
+        allowZeroKey: Boolean = true,
+    ): List<ByteArray> {
         val seen = LinkedHashSet<String>()
         val out = mutableListOf<ByteArray>()
         for (source in sources) {
             for (key in source) {
                 if (key.size != KEY_BYTES) continue
-                if (key.all { it == 0.toByte() }) continue
+                if (!allowZeroKey && key.all { it == 0.toByte() }) continue
                 if (seen.add(key.toHex())) out += key.copyOf()
             }
         }
@@ -61,29 +68,35 @@ internal object MfcKeyMap {
      * Tries every key as Key A and Key B on every sector. A sector that no key
      * opens is simply missing from the result, so the caller can report it.
      *
+     * @param abort stops the scan early when the user cancels.
      * @param onSectorDone called after each sector, for the progress bar.
      */
     fun build(
         sectorCount: Int,
         keys: List<ByteArray>,
         authenticate: (sector: Int, key: ByteArray, keyA: Boolean) -> Boolean,
+        abort: () -> Boolean = { false },
         onSectorDone: ((Int) -> Unit)? = null,
     ): Map<Int, SectorKeys> {
         val order = keys.toMutableList()
         val result = LinkedHashMap<Int, SectorKeys>()
 
         for (sector in 0 until sectorCount) {
+            if (abort()) break
             var keyA: ByteArray? = null
             var keyB: ByteArray? = null
             for (candidate in order) {
+                if (abort()) break
                 if (keyA == null && authenticate(sector, candidate, true)) {
                     keyA = candidate
                 }
+                if (abort()) break
                 if (keyB == null && authenticate(sector, candidate, false)) {
                     keyB = candidate
                 }
                 if (keyA != null && keyB != null) break
             }
+            if (abort()) break
             if (keyA != null || keyB != null) {
                 result[sector] = SectorKeys(keyA?.copyOf(), keyB?.copyOf())
                 // Key reuse is very likely: try the keys that just worked first.

@@ -10,7 +10,7 @@ index 49ea6d4..830f68c 100644
 +// requests it. g_user_interrupt is reset before the next console command.
 +static void lua_interrupt_hook(lua_State *L, lua_Debug *ar) {
 +    (void) ar;
-+    if (g_user_interrupt) {
++    if (pm3_user_interrupt_get()) {
 +        luaL_error(L, "stopped by user");
 +    }
 +}
@@ -74,7 +74,7 @@ index 49ea6d4..830f68c 100644
 +    const char *fmt = luaL_optstring(L, 1, "*l");
 +    char *line = pm3_input_read_line();
 +    if (line == NULL) {
-+        if (g_user_interrupt) {
++        if (pm3_user_interrupt_get()) {
 +            return luaL_error(L, "stopped by user");
 +        }
 +        lua_pushnil(L);
@@ -173,12 +173,14 @@ diff --git a/client/src/ui.c b/client/src/ui.c
 index 265fbd5..925dce4 100644
 --- a/client/src/ui.c
 +++ b/client/src/ui.c
-@@ -61,6 +61,17 @@ bool g_GridLocked = false;
+@@ -61,6 +61,19 @@ bool g_GridLocked = false;
  
  pthread_mutex_t g_print_lock = PTHREAD_MUTEX_INITIALIZER;
  
++#include <stdatomic.h>
++
 +// Set by the host to interrupt the command in progress (console Stop).
-+volatile bool g_user_interrupt = false;
++static _Atomic bool g_user_interrupt = false;
 +
 +// Serialises the grabbed-output buffer: the host may drain it while a command
 +// is still appending output from its own thread.
@@ -191,7 +193,7 @@ index 265fbd5..925dce4 100644
  static void fPrintAndLog(FILE *stream, const char *fmt, ...);
  
  #ifdef _WIN32
-@@ -172,17 +183,21 @@ int searchHomeFilePath(char **foundpath, const char *subdir, const char *filenam
+@@ -172,17 +184,22 @@ int searchHomeFilePath(char **foundpath, const char *subdir, const char *filenam
  }
  
  void free_grabber(void) {
@@ -200,6 +202,7 @@ index 265fbd5..925dce4 100644
      g_grabbed_output.ptr = NULL;
      g_grabbed_output.size = 0;
      g_grabbed_output.idx = 0;
++    g_grabber_capture = false;
 +    pthread_mutex_unlock(&g_grabber_lock);
  }
  
@@ -213,7 +216,7 @@ index 265fbd5..925dce4 100644
              PrintAndLogEx(WARNING, "Failed to allocate memory");
              return;
          }
-@@ -193,10 +208,175 @@ static void fill_grabber(const char *string) {
+@@ -193,10 +210,183 @@ static void fill_grabber(const char *string) {
      int len = snprintf(g_grabbed_output.ptr + g_grabbed_output.idx, MAX_PRINT_BUFFER, "%s", string);
      if (len < 0 || len > MAX_PRINT_BUFFER) {
          // We leave current g_grabbed_output_len untouched
@@ -368,15 +371,23 @@ index 265fbd5..925dce4 100644
 +    return waiting;
 +}
 +
++bool pm3_user_interrupt_get(void) {
++    return atomic_load_explicit(&g_user_interrupt, memory_order_acquire);
++}
++
++void pm3_user_interrupt_set(bool interrupted) {
++    atomic_store_explicit(&g_user_interrupt, interrupted, memory_order_release);
++}
++
 +char *pm3_input_read_line(void) {
 +    pthread_mutex_lock(&g_input_lock);
 +    g_input_waiting = true;
-+    while (!g_input_ready && !g_user_interrupt) {
++    while (!g_input_ready && !pm3_user_interrupt_get()) {
 +        pthread_cond_wait(&g_input_cond, &g_input_lock);
 +    }
 +    g_input_waiting = false;
 +    char *result = NULL;
-+    if (!g_user_interrupt && g_input_ready) {
++    if (!pm3_user_interrupt_get() && g_input_ready) {
 +        result = g_input_line;
 +        g_input_line = NULL;
 +    } else {
@@ -402,7 +413,7 @@ diff --git a/client/src/ui.h b/client/src/ui.h
 index 0b77005..e12f3d8 100644
 --- a/client/src/ui.h
 +++ b/client/src/ui.h
-@@ -94,6 +94,20 @@ void memcpy_filter_ansi(void *dest, const void *src, size_t n, bool filter);
+@@ -94,6 +94,21 @@ void memcpy_filter_ansi(void *dest, const void *src, size_t n, bool filter);
  void memcpy_filter_rlmarkers(void *dest, const void *src, size_t n);
  void memcpy_filter_emoji(void *dest, const void *src, size_t n, emojiMode_t mode);
  void free_grabber(void);
@@ -419,7 +430,8 @@ index 0b77005..e12f3d8 100644
 +char *pm3_input_read_line(void);
 +
 +// Host-side interrupt flag: long loops and the Lua script hook poll it.
-+extern volatile bool g_user_interrupt;
++bool pm3_user_interrupt_get(void);
++void pm3_user_interrupt_set(bool interrupted);
  
  int searchHomeFilePath(char **foundpath, const char *subdir, const char *filename, bool create_home);
  
@@ -431,7 +443,7 @@ index e8fb7c5..ad6a640 100644
  #include <fcntl.h>
  
  int kbd_enter_pressed(void) {
-+    if (g_user_interrupt) {
++    if (pm3_user_interrupt_get()) {
 +        return 1;
 +    }
      int flags;

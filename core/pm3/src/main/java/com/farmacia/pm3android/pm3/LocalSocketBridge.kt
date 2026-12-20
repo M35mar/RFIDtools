@@ -38,13 +38,22 @@ class LocalSocketBridge(private val socketName: String) {
     @Volatile
     var onBridgeLost: ((Throwable?) -> Unit)? = null
 
+    @Volatile
     private var server: LocalServerSocket? = null
+
+    @Volatile
     private var client: LocalSocket? = null
+
+    @Volatile
     private var deviceInput: InputStream? = null
+
+    @Volatile
     private var deviceOutput: OutputStream? = null
 
     @Volatile
     private var running = false
+
+    private val stopped = AtomicBoolean(false)
 
     /**
      * Bumped by every start() and every accepted client: a pump that outlives
@@ -56,6 +65,8 @@ class LocalSocketBridge(private val socketName: String) {
 
     /** Counted down once accept() is reached, see the class contract. */
     private val acceptStarted = CountDownLatch(1)
+
+    @Volatile
     private var acceptThread: Thread? = null
 
     /**
@@ -68,6 +79,7 @@ class LocalSocketBridge(private val socketName: String) {
         this.deviceInput = deviceInput
         this.deviceOutput = deviceOutput
         running = true
+        stopped.set(false)
         lostReported.set(false)
         generation.incrementAndGet()
         // The abstract socket name is fixed and shared with the native client:
@@ -150,6 +162,7 @@ class LocalSocketBridge(private val socketName: String) {
 
     /** Client commands: socket → USB. */
     private fun pumpSocketToUsb(socketInput: InputStream, myGeneration: Int) {
+        val output = deviceOutput ?: return
         val buffer = ByteArray(SOCKET_READ_BUFFER)
         try {
             while (true) {
@@ -158,8 +171,8 @@ class LocalSocketBridge(private val socketName: String) {
                 if (!isCurrent(myGeneration)) return
                 if (length < 0) break
                 if (length > 0) {
-                    deviceOutput?.write(buffer, 0, length)
-                    deviceOutput?.flush()
+                    output.write(buffer, 0, length)
+                    output.flush()
                 }
             }
             bridgeLost(myGeneration, null)
@@ -209,19 +222,24 @@ class LocalSocketBridge(private val socketName: String) {
 
     /** Closes the listener, the client connection and both transport streams. */
     fun stop() {
+        if (!stopped.compareAndSet(false, true)) return
         running = false
-        runCatching { client?.close() }
+        val activeClient = client
         client = null
-        runCatching { server?.close() }
+        runCatching { activeClient?.close() }
+        val activeServer = server
         server = null
-        runCatching { deviceInput?.close() }
+        runCatching { activeServer?.close() }
+        val input = deviceInput
         deviceInput = null
-        runCatching { deviceOutput?.close() }
+        runCatching { input?.close() }
+        val output = deviceOutput
         deviceOutput = null
+        runCatching { output?.close() }
         val thread = acceptThread
+        acceptThread = null
         if (thread != null && thread !== Thread.currentThread()) {
             runCatching { thread.join(JOIN_WAIT_MS) }
         }
-        acceptThread = null
     }
 }

@@ -6,6 +6,7 @@
 
 package com.farmacia.pm3android.ui.nfc
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -85,6 +86,10 @@ fun ApduConsoleScreen(
     val activity = LocalActivity.current
     val context = LocalContext.current
     val session = remember(activity) { activity?.let { NfcSession(it) } }
+
+    BackHandler(enabled = true) {
+        if (!state.busy) onClose()
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
     var nfcEnabled by remember { mutableStateOf(session?.isEnabled == true) }
     var input by rememberSaveable { mutableStateOf("") }

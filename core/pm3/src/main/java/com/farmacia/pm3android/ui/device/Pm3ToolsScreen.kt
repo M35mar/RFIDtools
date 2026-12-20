@@ -47,7 +47,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -86,10 +86,10 @@ fun Pm3ToolsScreen(
     viewModel: Pm3ViewModel,
     onOpenConsole: () -> Unit = {},
 ) {
-    val connectionState by viewModel.connectionState.collectAsState()
-    val busy by viewModel.busy.collectAsState()
-    val history by viewModel.history.collectAsState()
-    val lastResult by viewModel.lastResult.collectAsState()
+    val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val busy by viewModel.busy.collectAsStateWithLifecycle()
+    val history by viewModel.history.collectAsStateWithLifecycle()
+    val lastResult by viewModel.lastResult.collectAsStateWithLifecycle()
     val enabled = connectionState == Pm3ConnectionState.CONNECTED && !busy
     val accents = MaterialTheme.pm3Accents
     @SuppressLint("LocalContextResourcesRead")

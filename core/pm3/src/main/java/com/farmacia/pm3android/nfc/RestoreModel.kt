@@ -84,10 +84,21 @@ fun interface RestoreProgress {
 }
 
 /** Raised when the tag cannot be used at all (wrong family, moved away, ...). */
-class TagUnusableException(message: String, cause: Throwable? = null) : IOException(message, cause)
+class TagUnusableException(
+    message: String,
+    cause: Throwable? = null,
+    /** Completed steps before the tag left the field, if any writes happened. */
+    val partialReport: RestoreReport? = null,
+    override val errorCode: NfcErrorCode? = null,
+    override val errorArgs: List<Any> = emptyList(),
+) : IOException(message, cause), CodedNfcError
 
 /** Raised when the tag keeps refusing authentication and a password is needed. */
-class TagAuthException(message: String) : IOException(message)
+class TagAuthException(
+    message: String,
+    override val errorCode: NfcErrorCode? = null,
+    override val errorArgs: List<Any> = emptyList(),
+) : IOException(message), CodedNfcError
 
 /**
  * A restore that would start writing without being able to finish. The

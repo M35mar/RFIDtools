@@ -13,11 +13,14 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.farmacia.pm3android.R
+import com.farmacia.pm3android.data.StreamCopy
 import com.farmacia.pm3android.pm3.Pm3Resources
 import java.io.File
 import java.io.IOException
 
 object NfcFileStore {
+
+    private const val MAX_COLLISIONS = 1_000
 
     /** Copies a document chosen with SAF into the app home and returns it. */
     fun import(context: Context, uri: Uri): File {
@@ -30,11 +33,32 @@ object NfcFileStore {
         if (!MfcKeyFiles.isKeyFile(displayName)) {
             throw DumpFormatException(context.getString(R.string.nfc_import_format))
         }
-        val target = uniqueTarget(home, sanitizeFileName(displayName))
+        val target = createExclusiveTarget(context, home, sanitizeFileName(displayName))
         val input = context.contentResolver.openInputStream(uri)
-            ?: throw IOException(context.getString(R.string.common_input_unavailable))
-        input.use { source ->
-            target.outputStream().use { sink -> source.copyTo(sink) }
+            ?: run {
+                target.delete()
+                throw IOException(context.getString(R.string.common_input_unavailable))
+            }
+        try {
+            input.use { source ->
+                target.outputStream().buffered().use { sink ->
+                    StreamCopy.copyLimited(
+                        source = source,
+                        sink = sink,
+                        maxBytes = StreamCopy.MAX_KEY_OR_SCRIPT_BYTES,
+                    ) {
+                        IOException(
+                            context.getString(
+                                R.string.error_file_too_large,
+                                (StreamCopy.MAX_KEY_OR_SCRIPT_BYTES / (1024 * 1024)).toInt(),
+                            ),
+                        )
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            target.delete()
+            throw t
         }
         return target
     }
@@ -67,17 +91,19 @@ object NfcFileStore {
         return cleaned.ifBlank { "nfc-${System.currentTimeMillis()}.bin" }
     }
 
-    private fun uniqueTarget(home: File, name: String): File {
-        var candidate = File(home, name)
-        if (!candidate.exists()) return candidate
+    private fun createExclusiveTarget(context: Context, home: File, name: String): File {
+        val canonicalHome = home.canonicalFile
         val dot = name.lastIndexOf('.')
         val stem = if (dot > 0) name.substring(0, dot) else name
         val extension = if (dot > 0) name.substring(dot) else ""
-        var counter = 1
-        while (candidate.exists()) {
-            candidate = File(home, "$stem-$counter$extension")
-            counter++
+        for (counter in 0..MAX_COLLISIONS) {
+            val candidateName = if (counter == 0) name else "$stem-$counter$extension"
+            val candidate = File(home, candidateName)
+            if (candidate.canonicalFile.parentFile != canonicalHome) {
+                throw IOException(context.getString(R.string.error_no_free_filename, name))
+            }
+            if (candidate.createNewFile()) return candidate
         }
-        return candidate
+        throw IOException(context.getString(R.string.error_no_free_filename, name))
     }
 }

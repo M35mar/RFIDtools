@@ -550,5 +550,5 @@ class MfcValueViewModel(application: Application) : AndroidViewModel(application
         getApplication<Application>().getString(message, *args)
 
     private fun errorText(t: Throwable): String =
-        t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+        NfcErrorFormatter.format(getApplication(), t)
 }

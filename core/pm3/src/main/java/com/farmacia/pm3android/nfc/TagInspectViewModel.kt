@@ -203,8 +203,13 @@ class TagInspectViewModel(application: Application) : AndroidViewModel(applicati
     /** Memory read but not saved yet; kept out of the UI state. */
     private var pendingCapture: PendingCapture? = null
 
+    /** Active tag inspection/read coroutine, cancelled on close() or retry(). */
+    private var activeJob: kotlinx.coroutines.Job? = null
+
     /** Opens the overlay, or restarts it for a new tag. */
     fun start() {
+        activeJob?.cancel()
+        activeJob = null
         desfireKey = null
         plusKey = null
         pendingCapture = null
@@ -212,7 +217,8 @@ class TagInspectViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun close() {
-        if (stateFlow.value.busy) return
+        activeJob?.cancel()
+        activeJob = null
         desfireKey = null
         plusKey = null
         pendingCapture = null
@@ -220,10 +226,13 @@ class TagInspectViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun retry() {
+        activeJob?.cancel()
+        activeJob = null
         desfireKey = null
         plusKey = null
         pendingCapture = null
         stateFlow.value = stateFlow.value.copy(
+            busy = false,
             identity = null,
             details = null,
             content = null,
@@ -291,7 +300,8 @@ class TagInspectViewModel(application: Application) : AndroidViewModel(applicati
                 error = null,
             ),
         )
-        viewModelScope.launch {
+        activeJob?.cancel()
+        activeJob = viewModelScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
                     readDesfireWithKey(tag, details, key, keyNo)
@@ -414,7 +424,8 @@ class TagInspectViewModel(application: Application) : AndroidViewModel(applicati
                 error = null,
             ),
         )
-        viewModelScope.launch {
+        activeJob?.cancel()
+        activeJob = viewModelScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
                     readPlusSector(tag, key, sector, keyB)
@@ -493,7 +504,8 @@ class TagInspectViewModel(application: Application) : AndroidViewModel(applicati
         if (current.plusRead.stage != PlusReadStage.NONE) return
         stateFlow.value = current.copy(busy = true, error = null)
         val classic = MifareClassic.get(tag) != null
-        viewModelScope.launch {
+        activeJob?.cancel()
+        activeJob = viewModelScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) { inspect(tag) }
                 val latest = stateFlow.value
@@ -595,7 +607,8 @@ class TagInspectViewModel(application: Application) : AndroidViewModel(applicati
             busy = true,
             dump = DumpState(stage = DumpStage.READING),
         )
-        viewModelScope.launch {
+        activeJob?.cancel()
+        activeJob = viewModelScope.launch {
             try {
                 readIntoState(tag, classic)
             } catch (t: CancellationException) {

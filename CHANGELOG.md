@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.5.1 – 2026-12-20
+
+### Security & Reliability
+- **NFC write-safety**: verified `PWD_AUTH(targetPwd)` + 2-byte `PACK` before writing `CFG0`/`CFG1` in `Type2PasswordTool` and `MfuRestorer` (with config rollback on mismatch); inclusive Ultralight UID rollback with read-back verification and `Warning` state for unverified Classic UID writes; real raw read-back / second-tap verification after `NdefFormatable.format()`; `BackHandler` write guards across all 8 NFC overlays.
+- **JNI, C/C++ & Python runtime**: resolved `native_close()` deadlock against Lua `io.read()` via C11 `_Atomic bool` interrupt accessors + `pm3_input_cancel()`; migrated JNI output bridges to `jbyteArray` (full UTF-8 including 4-byte code points); switched `.cmd` queue reader to `getline()`; fixed `pm3.grabbed_output` and unconditional stop hook in `Pm3PythonRunner`.
+- **PM3 transports & concurrency**: fixed BLE RX overflow reader wake-up (`BleByteStream`), `Pm3Client` atomic `CONNECTED` publication and `Dispatchers.IO` teardown, `Stop`/`Disconnect` abort during `CONNECTING` (with 10 s SPP timeout), and serialized `streamBuffer` access.
+- **NFC protocol correctness**: mandatory trailer access-bit + Key B verification in `MfcRestorer`/`MfcFormatter`, preserved `000000000000` key in `MfcKeyMap` with cooperative `abort`, DESFire legacy mutual `RndA'` verification + Single DES session key + IV recovery, fresh `0xB2` random per `pwdId` in `Iso15693Dumper`, strict `PlusSession` length checks, and `HceEngine` Case 2E extended `Le`.
+- **Storage, `FileProvider`, Updater & i18n**: restricted `file_paths.xml` to `cacheDir/shared/` and `cacheDir/updates/`; shared bounded `StreamCopy.copyLimited` on all imports; atomic collision-safe `NfcDumpSaver`; manual HTTPS redirect allowlist (max 5 hops) + 1 MB JSON cap in `UpdateManager`; strict `archiveCode > installedCode` and full multi-signer set comparison in `ApkInstaller`; 100% EN/IT localization (`1114 / 1114` keys) with typed `NfcErrorCode`/`NfcErrorFormatter`.
+
+### Changed
+- **Architecture & Compose UI**: decomposed `Pm3ViewModel` into `ExecutionGate`, `ConsoleController`, `FilesController`, and `UpdateController`; introduced `Pm3OverlayHost` with explicit Z-order stack and isolated state collection; async debounced Console search on `Dispatchers.Default`; isolated HCE live log cards + `SavedStateHandle` draft persistence (`active = false` on restore); `TagInspectScreen` migrated to `LazyColumn`; 100% `collectAsStateWithLifecycle()`.
+- **Build & CI**: isolated `prepare-pm3.sh` staging into `core/pm3/build/pm3-src/` (leaving `third_party/proxmark3` clean) with per-file patch verification and `build/generated/jniLibs` output; `C_VISIBILITY_PRESET hidden` in `CMakeLists.txt`; pinned GitHub Actions to commit SHAs, scoped `permissions: contents: read` with a dedicated `release` job, and added CI checks for EN/IT `strings.xml` parity, 16 KB ELF alignment, and `JNI_OnLoad` export.
+
 ## 2.5.0 – 2026-11-25
 
 ### Added

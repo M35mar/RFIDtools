@@ -6,6 +6,7 @@
 
 package com.farmacia.pm3android.ui.nfc
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -85,6 +86,10 @@ fun MfcValueScreen(
 ) {
     val activity = LocalActivity.current
     val session = remember(activity) { activity?.let { NfcSession(it) } }
+
+    BackHandler(enabled = true) {
+        if (!state.busy) onClose()
+    }
 
     var nfcEnabled by remember { mutableStateOf(session?.isEnabled == true) }
     val lifecycleOwner = LocalLifecycleOwner.current

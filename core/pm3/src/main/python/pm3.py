@@ -22,6 +22,9 @@ class pm3:
         self._grabbed_output = ""
 
     def console(self, cmd, capture=True, quiet=True):
+        # Clear previous output before calling the bridge so a raised exception
+        # never leaves stale output in grabbed_output.
+        self._grabbed_output = ""
         output = _Bridge.console(str(cmd), bool(capture), bool(quiet))
         self._grabbed_output = output if capture else ""
         # The Android bridge always captures. Emulate the upstream quiet=False

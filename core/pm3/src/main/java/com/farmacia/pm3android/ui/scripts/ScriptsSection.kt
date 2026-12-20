@@ -28,7 +28,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,10 +54,10 @@ fun ScriptsSection(
     viewModel: Pm3ViewModel,
     onScriptStarted: () -> Unit = {},
 ) {
-    val scripts by viewModel.scripts.collectAsState()
-    val connectionState by viewModel.connectionState.collectAsState()
-    val busy by viewModel.busy.collectAsState()
-    val fileOpBusy by viewModel.fileOpBusy.collectAsState()
+    val scripts by viewModel.scripts.collectAsStateWithLifecycle()
+    val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val busy by viewModel.busy.collectAsStateWithLifecycle()
+    val fileOpBusy by viewModel.fileOpBusy.collectAsStateWithLifecycle()
 
     // Paths, not objects: dialogs and typed arguments survive a rotation.
     var pendingDeletePath by rememberSaveable { mutableStateOf<String?>(null) }

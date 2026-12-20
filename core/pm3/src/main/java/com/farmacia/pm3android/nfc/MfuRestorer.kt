@@ -160,23 +160,56 @@ class MfuRestorer(private val transport: UltralightTransport) {
                     add(StepResult(layout.packPage, StepStatus.SKIPPED, StepNote.KEEP_CURRENT_KEYS))
                     add(StepResult(layout.pwdPage, StepStatus.SKIPPED, StepNote.KEEP_CURRENT_KEYS))
                 } else {
-                    if (auth.pack != null && auth.pack.contentEquals(dumpPack.copyOf(2))) {
-                        add(StepResult(layout.packPage, StepStatus.UNCHANGED))
+                    val packStepIndex = steps.size
+                    val packStep = if (auth.pack != null && auth.pack.contentEquals(dumpPack.copyOf(2))) {
+                        StepResult(layout.packPage, StepStatus.UNCHANGED)
                     } else {
-                        add(writePage(layout.packPage, dumpPack))
+                        writePage(layout.packPage, dumpPack)
                     }
-                    if (auth.password != null && auth.password.contentEquals(dumpPwd)) {
-                        add(StepResult(layout.pwdPage, StepStatus.UNCHANGED))
+                    add(packStep)
+
+                    val pwdStepIndex = steps.size
+                    val pwdStep = if (auth.password != null && auth.password.contentEquals(dumpPwd)) {
+                        StepResult(layout.pwdPage, StepStatus.UNCHANGED)
                     } else {
-                        val step = writePage(layout.pwdPage, dumpPwd)
-                        add(step)
-                        if (step.status == StepStatus.WRITTEN ||
-                            step.status == StepStatus.VERIFIED
-                        ) {
+                        writePage(layout.pwdPage, dumpPwd)
+                    }
+                    add(pwdStep)
+
+                    val wrotePack = packStep.status == StepStatus.WRITTEN
+                    val wrotePwd = pwdStep.status == StepStatus.WRITTEN
+                    if (packStep.status == StepStatus.FAILED || pwdStep.status == StepStatus.FAILED) {
+                        configBlocked = true
+                    } else if (wrotePack || wrotePwd) {
+                        // Prove that PWD and PACK actually took effect on the
+                        // tag BEFORE writing CFG0/CFG1, so a spurious ACK on a
+                        // clone can never lock the card with a mismatched key.
+                        val verifiedPack = authenticate(dumpPwd)
+                        if (verifiedPack != null && verifiedPack.contentEquals(dumpPack.copyOf(2))) {
                             finalPassword = dumpPwd
+                            if (wrotePack) {
+                                steps[packStepIndex] = packStep.copy(status = StepStatus.VERIFIED)
+                            }
+                            if (wrotePwd) {
+                                steps[pwdStepIndex] = pwdStep.copy(status = StepStatus.VERIFIED)
+                            }
                         } else {
+                            if (wrotePack) {
+                                steps[packStepIndex] = packStep.copy(
+                                    status = StepStatus.FAILED,
+                                    note = StepNote.VERIFY_FAILED,
+                                )
+                            }
+                            if (wrotePwd) {
+                                steps[pwdStepIndex] = pwdStep.copy(
+                                    status = StepStatus.FAILED,
+                                    note = StepNote.VERIFY_FAILED,
+                                )
+                            }
                             configBlocked = true
                         }
+                    } else {
+                        finalPassword = dumpPwd
                     }
                 }
 
@@ -322,7 +355,10 @@ class MfuRestorer(private val transport: UltralightTransport) {
             throw unusable
         } catch (e: IOException) {
             if (auth.password == null) {
-                throw TagAuthException("il tag richiede una password")
+                throw TagAuthException(
+                    "Tag requires a password",
+                    errorCode = NfcErrorCode.MFU_NEEDS_PASSWORD,
+                )
             }
             throw e
         }
@@ -355,7 +391,11 @@ class MfuRestorer(private val transport: UltralightTransport) {
             byteArrayOf(CMD_READ.toByte(), start.toByte()),
         )
         if (response.size != 16) {
-            throw IOException("READ $start: risposta di ${response.size} byte")
+            throw NfcIoException(
+                "READ $start: ${response.size}-byte response",
+                errorCode = NfcErrorCode.MFU_READ_SHORT_RESPONSE,
+                errorArgs = listOf(start, response.size),
+            )
         }
         return response
     }

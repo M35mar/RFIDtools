@@ -19,10 +19,14 @@ import android.content.Intent
 import android.content.IntentFilter
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import com.farmacia.pm3android.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.io.IOException
 import java.util.UUID
 
@@ -33,6 +37,7 @@ class BluetoothSpp(private val context: Context) {
         val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
 
         private const val CONNECT_ATTEMPTS = 3
+        private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val RETRY_BACKOFF_MS = 150L
         private const val FALLBACK_CHANNEL = 1
     }
@@ -165,15 +170,15 @@ class BluetoothSpp(private val context: Context) {
     @Throws(IOException::class)
     suspend fun open(address: String): Pm3Port = withContext(Dispatchers.IO) {
         val current = adapter
-            ?: throw IOException("Bluetooth non supportato")
+            ?: throw IOException(context.getString(R.string.bt_err_unsupported))
         if (!BluetoothPermissions.has(context, scan = false)) {
-            throw IOException("Permesso Bluetooth mancante")
+            throw IOException(context.getString(R.string.bt_err_permission_missing))
         }
         if (!current.isEnabled) {
-            throw IOException("Bluetooth spento")
+            throw IOException(context.getString(R.string.bt_err_disabled))
         }
         if (!BluetoothAddress.isValid(address)) {
-            throw IOException("Indirizzo Bluetooth non valido")
+            throw IOException(context.getString(R.string.bt_err_invalid_address))
         }
 
         cancelRequested = false
@@ -182,12 +187,12 @@ class BluetoothSpp(private val context: Context) {
         val device = try {
             current.getRemoteDevice(BluetoothAddress.normalize(address))
         } catch (t: IllegalArgumentException) {
-            throw IOException("Indirizzo Bluetooth non valido", t)
+            throw IOException(context.getString(R.string.bt_err_invalid_address), t)
         }
 
         var lastError: Throwable? = null
         for (attempt in 0 until CONNECT_ATTEMPTS) {
-            if (cancelRequested) throw IOException("Connessione annullata")
+            if (cancelRequested) throw IOException(context.getString(R.string.bt_err_cancelled))
             val socket = try {
                 if (attempt == CONNECT_ATTEMPTS - 1) {
                     createChannelSocket(device)
@@ -199,7 +204,7 @@ class BluetoothSpp(private val context: Context) {
                 continue
             }
             if (socket == null) {
-                lastError = IOException("Socket SPP non disponibile")
+                lastError = IOException(context.getString(R.string.bt_err_spp_socket_unavailable))
                 continue
             }
 
@@ -209,16 +214,21 @@ class BluetoothSpp(private val context: Context) {
             if (cancelRequested) {
                 runCatching { socket.close() }
                 if (activeSocket === socket) activeSocket = null
-                throw IOException("Connessione annullata")
+                throw IOException(context.getString(R.string.bt_err_cancelled))
             }
             try {
-                runInterruptible { socket.connect() }
-                if (cancelRequested) throw IOException("Connessione annullata")
+                withTimeout(CONNECT_TIMEOUT_MS) {
+                    runInterruptible { socket.connect() }
+                }
+                if (cancelRequested) throw IOException(context.getString(R.string.bt_err_cancelled))
                 // Force the stream creation here: a half-open socket would
                 // otherwise fail later, inside the bridge.
                 socket.inputStream
                 socket.outputStream
                 return@withContext SppPort(socket)
+            } catch (t: TimeoutCancellationException) {
+                lastError = IOException(context.getString(R.string.bt_err_spp_timeout), t)
+                runCatching { socket.close() }
             } catch (t: CancellationException) {
                 // runInterruptible turns cancellation into an interrupt on the
                 // connecting thread: rethrow it instead of retrying.
@@ -230,11 +240,11 @@ class BluetoothSpp(private val context: Context) {
             } finally {
                 if (activeSocket === socket) activeSocket = null
             }
-            runCatching { Thread.sleep(RETRY_BACKOFF_MS) }
+            delay(RETRY_BACKOFF_MS)
         }
         throw IOException(
-            lastError?.message?.let { "Connessione SPP non riuscita: $it" }
-                ?: "Connessione SPP non riuscita",
+            lastError?.message?.let { context.getString(R.string.bt_err_spp_failed_detail, it) }
+                ?: context.getString(R.string.bt_err_spp_failed),
             lastError,
         )
     }

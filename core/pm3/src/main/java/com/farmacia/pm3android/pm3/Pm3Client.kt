@@ -68,6 +68,11 @@ class Pm3Client(context: Context) {
 
     private val bridge = AtomicReference<LocalSocketBridge?>(null)
     private val openedPort = AtomicReference<Pm3Port?>(null)
+    private val connectingBridge = AtomicReference<LocalSocketBridge?>(null)
+    private val connectingPort = AtomicReference<Pm3Port?>(null)
+
+    /** Serialises non-blocking state/ownership publication vs link-loss/abort. */
+    private val stateLock = Any()
 
     private var homeReady = false
 
@@ -75,12 +80,12 @@ class Pm3Client(context: Context) {
     private var abortRequested = false
 
     /**
-     * True while a user-initiated disconnect is tearing the link down: the
-     * socket end-of-stream and the BLE disconnect it causes must not be
-     * reported as a lost connection.
+     * True only while a user-initiated [disconnect] is tearing the link down:
+     * the socket end-of-stream and the BLE disconnect it causes must not be
+     * reported as a lost connection. Never mutated by [abortNow].
      */
     @Volatile
-    private var closing = false
+    private var userClosing = false
 
     private val linkLostFlow = MutableSharedFlow<String>(extraBufferCapacity = 4)
 
@@ -114,19 +119,37 @@ class Pm3Client(context: Context) {
      * and must not be joined from inside its callback.
      */
     private fun onTransportGone(reason: String?, closeBridge: Boolean) {
-        if (closing) return
-        if (stateFlow.value == Pm3ConnectionState.DISCONNECTED) return
-        abortRequested = true
+        val staleBridge: LocalSocketBridge?
+        val staleConnectingBridge: LocalSocketBridge?
+        val stalePort: Pm3Port?
+        val staleConnectingPort: Pm3Port?
+        synchronized(stateLock) {
+            if (userClosing) return
+            if (stateFlow.value == Pm3ConnectionState.DISCONNECTED) return
+            abortRequested = true
+            staleBridge = if (closeBridge) bridge.getAndSet(null) else {
+                bridge.set(null)
+                null
+            }
+            staleConnectingBridge = if (closeBridge) connectingBridge.getAndSet(null) else {
+                connectingBridge.set(null)
+                null
+            }
+            stalePort = openedPort.getAndSet(null)
+            staleConnectingPort = connectingPort.getAndSet(null)
+            transportFlow.value = null
+            stateFlow.value = Pm3ConnectionState.DISCONNECTED
+        }
+        Pm3Native.stopRequested = true
+        runCatching { Pm3Native.nativeAbort() }
         linkLostFlow.tryEmit(
             reason?.takeIf { it.isNotBlank() }
                 ?: applicationContext.getString(R.string.device_bt_lost_message),
         )
-        if (closeBridge) {
-            runCatching { bridge.getAndSet(null)?.stop() }
-        }
-        runCatching { openedPort.getAndSet(null)?.close() }
-        transportFlow.value = null
-        stateFlow.value = Pm3ConnectionState.DISCONNECTED
+        runCatching { staleBridge?.stop() }
+        runCatching { staleConnectingBridge?.stop() }
+        runCatching { stalePort?.close() }
+        runCatching { staleConnectingPort?.close() }
     }
 
     fun foundDevice(): UsbDevice? = usb.findDevice()
@@ -156,11 +179,14 @@ class Pm3Client(context: Context) {
             return applicationContext.getString(R.string.connect_already_running)
         }
         abortRequested = false
-        closing = false
         // The socket name is fixed, so anything left by a previous attempt must
         // be released before binding it again ("address already in use").
-        bridge.getAndSet(null)?.let { runCatching { it.stop() } }
-        openedPort.getAndSet(null)?.let { runCatching { it.close() } }
+        withContext(Dispatchers.IO) {
+            bridge.getAndSet(null)?.let { runCatching { it.stop() } }
+            connectingBridge.getAndSet(null)?.let { runCatching { it.stop() } }
+            openedPort.getAndSet(null)?.let { runCatching { it.close() } }
+            connectingPort.getAndSet(null)?.let { runCatching { it.close() } }
+        }
         stateFlow.value = Pm3ConnectionState.CONNECTING
         // Remember the transport while connecting too: a USB detach or a
         // Bluetooth ACL drop has to abort only its own link.
@@ -178,17 +204,21 @@ class Pm3Client(context: Context) {
                 Pm3Transport.BT_CLASSIC -> openClassicPort(bluetoothAddress)
                 Pm3Transport.BT_LE -> openBlePort(bluetoothAddress)
             }
+            connectingPort.set(freshPort)
 
             val (input, output) = freshPort.streams()
             if (abortRequested) error(applicationContext.getString(R.string.connect_cancelled))
-            freshBridge = LocalSocketBridge(SOCKET_NAME).also {
-                // A pump that dies means the link is gone: report it instead of
-                // leaving the native client blocked on a dead socket.
-                it.onBridgeLost = { cause ->
-                    onTransportGone(cause?.message, closeBridge = false)
+            freshBridge = withContext(Dispatchers.IO) {
+                LocalSocketBridge(SOCKET_NAME).also {
+                    // A pump that dies means the link is gone: report it instead of
+                    // leaving the native client blocked on a dead socket.
+                    it.onBridgeLost = { cause ->
+                        onTransportGone(cause?.message, closeBridge = false)
+                    }
+                    it.start(input, output)
                 }
-                it.start(input, output)
             }
+            connectingBridge.set(freshBridge)
 
             val openLog = withContext(Dispatchers.IO) {
                 Pm3Native.nativeOpen(PORT)
@@ -208,28 +238,29 @@ class Pm3Client(context: Context) {
                 return@withLock message
             }
 
-            if (abortRequested) error(applicationContext.getString(R.string.connect_cancelled))
-            bridge.set(freshBridge)
-            openedPort.set(freshPort)
-            // abortNow() cannot take the lifecycle mutex (this call holds it),
-            // so it may have run while the resources were being published:
-            // close them now instead of leaving a CONNECTED state with no owner.
-            if (abortRequested) {
-                bridge.getAndSet(null)?.stop()
-                openedPort.getAndSet(null)?.close()
-                withContext(Dispatchers.IO) { runCatching { Pm3Native.nativeClose() } }
-                // Cleaned up here: keep the finally block from doing it twice.
-                freshBridge = null
-                freshPort = null
+            // Atomically check abortRequested and publish ownership + CONNECTED
+            // so a concurrent onTransportGone()/abortNow() can never leave a
+            // zombie CONNECTED state after tearing down the link.
+            val published = synchronized(stateLock) {
+                if (abortRequested) {
+                    false
+                } else {
+                    connectingBridge.set(null)
+                    connectingPort.set(null)
+                    bridge.set(freshBridge)
+                    openedPort.set(freshPort)
+                    transportFlow.value = transport
+                    connectLogFlow.value = openLog
+                    stateFlow.value = Pm3ConnectionState.CONNECTED
+                    true
+                }
+            }
+            if (!published) {
                 error(applicationContext.getString(R.string.connect_cancelled))
             }
-            transportFlow.value = transport
             // Ownership moved to the client; do not clean these up below.
             freshBridge = null
             freshPort = null
-
-            connectLogFlow.value = openLog
-            stateFlow.value = Pm3ConnectionState.CONNECTED
             openLog
         } catch (t: CancellationException) {
             // The caller was cancelled (for example the ViewModel was cleared):
@@ -245,23 +276,23 @@ class Pm3Client(context: Context) {
             transportFlow.value = null
             message
         } finally {
+            connectingBridge.compareAndSet(freshBridge, null)
+            connectingPort.compareAndSet(freshPort, null)
             if (freshBridge != null || freshPort != null) {
-                // The native open may have succeeded even when we are not
-                // taking ownership (cancellation or detach race). nativeClose
-                // takes the native API lock and may close the link: keep it off
-                // the caller's thread and NonCancellable so cancellation never
-                // skips native teardown.
+                // Keep nativeClose(), bridge.stop() and port.close() off the
+                // caller's thread and NonCancellable so cancellation never
+                // skips teardown or blocks the Main thread.
                 withContext(NonCancellable + Dispatchers.IO) {
                     runCatching { Pm3Native.nativeClose() }
+                    runCatching { freshBridge?.stop() }
+                    runCatching { freshPort?.close() }
                 }
             }
-            freshBridge?.stop()
-            freshPort?.close()
         }
     }
 
     suspend fun disconnect() = lifeCycleMutex.withLock {
-        closing = true
+        userClosing = true
         try {
             withContext(Dispatchers.IO) {
                 Pm3Native.nativeClose()
@@ -274,12 +305,36 @@ class Pm3Client(context: Context) {
             connectLogFlow.value = t.message?.takeIf { it.isNotBlank() }
                 ?: t.javaClass.simpleName
         } finally {
-            bridge.getAndSet(null)?.stop()
-            openedPort.getAndSet(null)?.close()
+            val activeBridge = bridge.getAndSet(null)
+            val activePort = openedPort.getAndSet(null)
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { activeBridge?.stop() }
+                runCatching { activePort?.close() }
+            }
             transportFlow.value = null
             stateFlow.value = Pm3ConnectionState.DISCONNECTED
-            closing = false
+            userClosing = false
         }
+    }
+
+    /**
+     * Aborts an in-flight [connect] immediately (USB, Classic SPP or BLE) so
+     * Stop/Disconnect never wait out a 33-second BLE or blocking SPP timeout.
+     */
+    fun cancelConnect() {
+        val inFlightBridge: LocalSocketBridge?
+        val inFlightPort: Pm3Port?
+        synchronized(stateLock) {
+            abortRequested = true
+            inFlightBridge = connectingBridge.getAndSet(null)
+            inFlightPort = connectingPort.getAndSet(null)
+        }
+        Pm3Native.stopRequested = true
+        runCatching { Pm3Native.nativeAbort() }
+        classicBluetooth.cancelConnect()
+        bleBluetooth.cancelConnect()
+        runCatching { inFlightBridge?.stop() }
+        runCatching { inFlightPort?.close() }
     }
 
     /**
@@ -288,18 +343,28 @@ class Pm3Client(context: Context) {
      * client.
      */
     fun abortNow() {
-        closing = true
-        abortRequested = true
+        val activeBridge: LocalSocketBridge?
+        val inFlightBridge: LocalSocketBridge?
+        val activePort: Pm3Port?
+        val inFlightPort: Pm3Port?
+        synchronized(stateLock) {
+            abortRequested = true
+            activeBridge = bridge.getAndSet(null)
+            inFlightBridge = connectingBridge.getAndSet(null)
+            activePort = openedPort.getAndSet(null)
+            inFlightPort = connectingPort.getAndSet(null)
+            transportFlow.value = null
+            stateFlow.value = Pm3ConnectionState.DISCONNECTED
+        }
         Pm3Native.stopRequested = true
         runCatching { Pm3Native.nativeAbort() }
         classicBluetooth.cancelConnect()
         bleBluetooth.cancelConnect()
-        bridge.getAndSet(null)?.stop()
-        openedPort.getAndSet(null)?.close()
+        runCatching { activeBridge?.stop() }
+        runCatching { inFlightBridge?.stop() }
+        runCatching { activePort?.close() }
+        runCatching { inFlightPort?.close() }
         runCatching { Pm3Native.nativeClose() }
-        transportFlow.value = null
-        stateFlow.value = Pm3ConnectionState.DISCONNECTED
-        closing = false
     }
 
     /** Kept for callers that want a simple synchronous close. */
@@ -323,7 +388,6 @@ class Pm3Client(context: Context) {
      * layer (the client accepts one command at a time).
      */
     suspend fun exec(cmd: String, onChunk: ((String) -> Unit)? = null): String {
-        Pm3Native.stopRequested = false
         if (onChunk == null) {
             return withContext(Dispatchers.IO) { Pm3Native.nativeExec(cmd) }
         }
@@ -381,7 +445,7 @@ class Pm3Client(context: Context) {
             error(applicationContext.getString(R.string.connect_permission_denied))
         }
         if (abortRequested) error(applicationContext.getString(R.string.connect_cancelled))
-        return usb.open(device)
+        return withContext(Dispatchers.IO) { usb.open(device) }
             ?: error(applicationContext.getString(R.string.connect_cdc_open_failed))
     }
 

@@ -52,11 +52,9 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -66,7 +64,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import org.json.JSONArray
+import org.json.JSONObject
 import com.farmacia.pm3android.R
 import com.farmacia.pm3android.nfc.NdefBuilder
 import com.farmacia.pm3android.nfc.NdefWriteKind
@@ -102,10 +103,82 @@ data class HceUiState(
     val observeModeEnabled: Boolean = false,
 )
 
-class HceViewModel(application: Application) : AndroidViewModel(application) {
+class HceViewModel(
+    application: Application,
+    private val savedState: SavedStateHandle,
+) : AndroidViewModel(application) {
 
-    private val stateFlow = MutableStateFlow(HceUiState())
+    private val stateFlow = MutableStateFlow(restoreDraft(savedState))
     val state: StateFlow<HceUiState> = stateFlow
+
+    private companion object {
+        const val KEY_MODE = "hce_mode"
+        const val KEY_NDEF_KIND = "hce_ndef_kind"
+        const val KEY_URI = "hce_uri"
+        const val KEY_TEXT = "hce_text"
+        const val KEY_VCARD_NAME = "hce_vcard_name"
+        const val KEY_VCARD_PHONE = "hce_vcard_phone"
+        const val KEY_SSID = "hce_ssid"
+        const val KEY_WIFI_PWD = "hce_wifi_pwd"
+        const val KEY_RULES_JSON = "hce_rules_json"
+
+        fun restoreDraft(handle: SavedStateHandle): HceUiState {
+            val mode = handle.get<String>(KEY_MODE)
+                ?.let { runCatching { HceMode.valueOf(it) }.getOrNull() }
+                ?: HceMode.TYPE4_NDEF
+            val ndefKind = handle.get<String>(KEY_NDEF_KIND)
+                ?.let { runCatching { NdefWriteKind.valueOf(it) }.getOrNull() }
+                ?: NdefWriteKind.URI
+            val rules = handle.get<String>(KEY_RULES_JSON)
+                ?.let(::deserializeRules)
+                ?: HceConfig.defaultRules()
+            // Always restore with active = false and observeModeEnabled = false
+            // after process death so RF emulation never reactivates silently.
+            return HceUiState(
+                visible = false,
+                mode = mode,
+                active = false,
+                ndefKind = ndefKind,
+                uri = handle.get<String>(KEY_URI) ?: "https://github.com/M35mar/RFIDtools",
+                text = handle.get<String>(KEY_TEXT).orEmpty(),
+                vcardName = handle.get<String>(KEY_VCARD_NAME).orEmpty(),
+                vcardPhone = handle.get<String>(KEY_VCARD_PHONE).orEmpty(),
+                ssid = handle.get<String>(KEY_SSID).orEmpty(),
+                wifiPassword = handle.get<String>(KEY_WIFI_PWD).orEmpty(),
+                rules = rules,
+                observeModeEnabled = false,
+            )
+        }
+
+        fun serializeRules(rules: List<ApduRule>): String {
+            val array = JSONArray()
+            for (rule in rules) {
+                array.put(
+                    JSONObject()
+                        .put("label", rule.label)
+                        .put("prefix", rule.commandPrefixHex)
+                        .put("response", rule.responseHex),
+                )
+            }
+            return array.toString()
+        }
+
+        fun deserializeRules(json: String): List<ApduRule>? = runCatching {
+            val array = JSONArray(json)
+            buildList(array.length()) {
+                for (i in 0 until array.length()) {
+                    val obj = array.getJSONObject(i)
+                    add(
+                        ApduRule(
+                            label = obj.optString("label"),
+                            commandPrefixHex = obj.optString("prefix"),
+                            responseHex = obj.optString("response"),
+                        ),
+                    )
+                }
+            }
+        }.getOrNull()
+    }
 
     fun start() {
         stateFlow.value = stateFlow.value.copy(visible = true)
@@ -265,6 +338,15 @@ class HceViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun syncRegistry() {
         val s = stateFlow.value
+        savedState[KEY_MODE] = s.mode.name
+        savedState[KEY_NDEF_KIND] = s.ndefKind.name
+        savedState[KEY_URI] = s.uri
+        savedState[KEY_TEXT] = s.text
+        savedState[KEY_VCARD_NAME] = s.vcardName
+        savedState[KEY_VCARD_PHONE] = s.vcardPhone
+        savedState[KEY_SSID] = s.ssid
+        savedState[KEY_WIFI_PWD] = s.wifiPassword
+        savedState[KEY_RULES_JSON] = serializeRules(s.rules)
         HceRegistry.updateConfig(
             HceConfig(
                 enabled = s.visible && s.active,
@@ -288,10 +370,6 @@ fun HceEmulatorScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val accents = MaterialTheme.pm3Accents
     val chrome = MaterialTheme.pm3Chrome
-
-    val apduLog by HceRegistry.apduLog.collectAsState()
-    val pollingLog by HceRegistry.pollingLog.collectAsState()
-    val sessionCount by HceRegistry.sessionCount.collectAsState()
 
     val observeSupported = remember(adapter) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && adapter != null) {
@@ -366,14 +444,7 @@ fun HceEmulatorScreen(
                             }
                         },
                         actions = {
-                            StatusPill(
-                                text = if (state.active) {
-                                    stringResource(R.string.hce_status_on, sessionCount)
-                                } else {
-                                    stringResource(R.string.hce_status_off)
-                                },
-                                color = if (state.active) accents.success else MaterialTheme.colorScheme.outline,
-                            )
+                            HceSessionStatusPill(active = state.active)
                         },
                     )
                     HorizontalDivider(color = chrome.chromeDivider)
@@ -623,62 +694,90 @@ fun HceEmulatorScreen(
                 }
 
                 if (state.mode == HceMode.POLLING_SNIFFER) {
-                    SectionCard(
-                        title = "${stringResource(R.string.hce_polling_log_title)} (${pollingLog.size})",
-                        accent = accents.info,
-                    ) {
-                        if (pollingLog.isEmpty()) {
-                            Text(
-                                text = stringResource(R.string.hce_polling_empty),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        } else {
-                            OutlinedButton(onClick = viewModel::clearLogs) {
-                                Text(stringResource(R.string.action_clear))
-                            }
-                            pollingLog.take(60).forEach { ev ->
-                                Text(
-                                    text = "[${ev.annotation}]  ${ev.dataHex}  (gain=${ev.gain}, Δ=${ev.deltaUs / 1000}ms)",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                            }
-                        }
-                    }
+                    HcePollingLogCard(onClear = viewModel::clearLogs)
                 } else {
-                    SectionCard(
-                        title = "${stringResource(R.string.hce_apdu_log_title)} (${apduLog.size})",
-                        accent = accents.info,
-                    ) {
-                        if (apduLog.isEmpty()) {
-                            Text(
-                                text = stringResource(R.string.hce_apdu_empty),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        } else {
-                            OutlinedButton(onClick = viewModel::clearLogs) {
-                                Text(stringResource(R.string.action_clear))
-                            }
-                            apduLog.take(50).forEach { ev ->
-                                Column(modifier = Modifier.padding(vertical = 2.dp)) {
-                                    Text(
-                                        text = ">> ${ev.commandHex}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = accents.usb,
-                                    )
-                                    Text(
-                                        text = "<< ${ev.responseHex}  (${ev.note})",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = accents.success,
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    HceApduLogCard(onClear = viewModel::clearLogs)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HceSessionStatusPill(active: Boolean) {
+    val sessionCount by HceRegistry.sessionCount.collectAsStateWithLifecycle()
+    val accents = MaterialTheme.pm3Accents
+    StatusPill(
+        text = if (active) {
+            stringResource(R.string.hce_status_on, sessionCount)
+        } else {
+            stringResource(R.string.hce_status_off)
+        },
+        color = if (active) accents.success else MaterialTheme.colorScheme.outline,
+    )
+}
+
+@Composable
+private fun HcePollingLogCard(onClear: () -> Unit) {
+    val pollingLog by HceRegistry.pollingLog.collectAsStateWithLifecycle()
+    val accents = MaterialTheme.pm3Accents
+    SectionCard(
+        title = "${stringResource(R.string.hce_polling_log_title)} (${pollingLog.size})",
+        accent = accents.info,
+    ) {
+        if (pollingLog.isEmpty()) {
+            Text(
+                text = stringResource(R.string.hce_polling_empty),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            OutlinedButton(onClick = onClear) {
+                Text(stringResource(R.string.action_clear))
+            }
+            pollingLog.take(60).forEach { ev ->
+                Text(
+                    text = "[${ev.annotation}]  ${ev.dataHex}  (gain=${ev.gain}, Δ=${ev.deltaUs / 1000}ms)",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HceApduLogCard(onClear: () -> Unit) {
+    val apduLog by HceRegistry.apduLog.collectAsStateWithLifecycle()
+    val accents = MaterialTheme.pm3Accents
+    SectionCard(
+        title = "${stringResource(R.string.hce_apdu_log_title)} (${apduLog.size})",
+        accent = accents.info,
+    ) {
+        if (apduLog.isEmpty()) {
+            Text(
+                text = stringResource(R.string.hce_apdu_empty),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            OutlinedButton(onClick = onClear) {
+                Text(stringResource(R.string.action_clear))
+            }
+            apduLog.take(50).forEach { ev ->
+                Column(modifier = Modifier.padding(vertical = 2.dp)) {
+                    Text(
+                        text = ">> ${ev.commandHex}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = accents.usb,
+                    )
+                    Text(
+                        text = "<< ${ev.responseHex}  (${ev.note})",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = accents.success,
+                    )
                 }
             }
         }

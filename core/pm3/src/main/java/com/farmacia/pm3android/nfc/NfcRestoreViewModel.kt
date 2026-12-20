@@ -451,6 +451,36 @@ class NfcRestoreViewModel(application: Application) : AndroidViewModel(applicati
                 )
             } catch (t: CancellationException) {
                 throw t
+            } catch (t: TagUnusableException) {
+                val partial = t.partialReport
+                if (partial != null) {
+                    stateFlow.value = stateFlow.value.copy(
+                        stage = RestoreStage.DONE,
+                        report = partial,
+                        progressDone = partial.steps.size,
+                        progressTotal = partial.steps.size,
+                        error = if (t.cause is TagLostException) {
+                            getApplication<Application>().getString(R.string.nfc_error_tag_lost)
+                        } else {
+                            errorText(t)
+                        },
+                    )
+                } else if (t.cause is TagLostException) {
+                    stateFlow.value = stateFlow.value.copy(
+                        stage = RestoreStage.PREVIEW,
+                        error = getApplication<Application>().getString(
+                            R.string.nfc_error_tag_lost,
+                        ),
+                    )
+                } else {
+                    stateFlow.value = stateFlow.value.copy(
+                        stage = RestoreStage.ERROR,
+                        error = getApplication<Application>().getString(
+                            R.string.nfc_error_restore,
+                            errorText(t),
+                        ),
+                    )
+                }
             } catch (t: TagLostException) {
                 stateFlow.value = stateFlow.value.copy(
                     stage = RestoreStage.PREVIEW,
@@ -634,6 +664,36 @@ class NfcRestoreViewModel(application: Application) : AndroidViewModel(applicati
                 )
             } catch (t: CancellationException) {
                 throw t
+            } catch (t: TagUnusableException) {
+                val partial = t.partialReport
+                if (partial != null) {
+                    stateFlow.value = stateFlow.value.copy(
+                        stage = RestoreStage.DONE,
+                        report = partial,
+                        progressDone = partial.steps.size,
+                        progressTotal = partial.steps.size,
+                        error = if (t.cause is TagLostException) {
+                            getApplication<Application>().getString(R.string.nfc_error_tag_lost)
+                        } else {
+                            errorText(t)
+                        },
+                    )
+                } else if (t.cause is TagLostException) {
+                    stateFlow.value = stateFlow.value.copy(
+                        stage = RestoreStage.PREVIEW,
+                        error = getApplication<Application>().getString(
+                            R.string.nfc_error_tag_lost,
+                        ),
+                    )
+                } else {
+                    stateFlow.value = stateFlow.value.copy(
+                        stage = RestoreStage.ERROR,
+                        error = getApplication<Application>().getString(
+                            R.string.nfc_error_restore,
+                            errorText(t),
+                        ),
+                    )
+                }
             } catch (t: TagLostException) {
                 stateFlow.value = stateFlow.value.copy(
                     stage = RestoreStage.WAITING,
@@ -722,6 +782,36 @@ class NfcRestoreViewModel(application: Application) : AndroidViewModel(applicati
                 )
             } catch (t: CancellationException) {
                 throw t
+            } catch (t: TagUnusableException) {
+                val partial = t.partialReport
+                if (partial != null) {
+                    stateFlow.value = stateFlow.value.copy(
+                        stage = RestoreStage.DONE,
+                        report = partial,
+                        progressDone = partial.steps.size,
+                        progressTotal = partial.steps.size,
+                        error = if (t.cause is TagLostException) {
+                            getApplication<Application>().getString(R.string.nfc_error_tag_lost)
+                        } else {
+                            errorText(t)
+                        },
+                    )
+                } else if (t.cause is TagLostException) {
+                    stateFlow.value = stateFlow.value.copy(
+                        stage = RestoreStage.PREVIEW,
+                        error = getApplication<Application>().getString(
+                            R.string.nfc_error_tag_lost,
+                        ),
+                    )
+                } else {
+                    stateFlow.value = stateFlow.value.copy(
+                        stage = RestoreStage.ERROR,
+                        error = getApplication<Application>().getString(
+                            R.string.nfc_error_restore,
+                            errorText(t),
+                        ),
+                    )
+                }
             } catch (t: TagLostException) {
                 stateFlow.value = stateFlow.value.copy(
                     stage = RestoreStage.WAITING,
@@ -1087,7 +1177,7 @@ class NfcRestoreViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private fun errorText(t: Throwable): String =
-        t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+        NfcErrorFormatter.format(getApplication(), t)
 
     private companion object {
 

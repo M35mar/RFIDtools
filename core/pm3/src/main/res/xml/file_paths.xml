@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The client's output files live in filesDir ($HOME for the client) -->
+<!-- Only explicit staging directories in cacheDir are exposed via FileProvider. -->
 <paths>
-    <files-path name="pm3home" path="" />
     <cache-path name="updates" path="updates/" />
     <cache-path name="shared" path="shared/" />
 </paths>

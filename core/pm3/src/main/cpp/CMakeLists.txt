@@ -15,7 +15,9 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(pm3android C CXX)
 
-set(PM3_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../third_party/proxmark3")
+if(NOT DEFINED PM3_SRC OR PM3_SRC STREQUAL "")
+    set(PM3_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../../build/pm3-src")
+endif()
 get_filename_component(PM3_SRC "${PM3_SRC}" ABSOLUTE)
 
 if(NOT EXISTS "${PM3_SRC}/client/experimental_lib/CMakeLists.txt")
@@ -84,5 +86,5 @@ target_link_options(pm3rrg_rdv4 PRIVATE "-Wl,-z,max-page-size=16384")
 
 set_target_properties(pm3rrg_rdv4 PROPERTIES
         OUTPUT_NAME pm3android
-        C_VISIBILITY_PRESET default
-        CXX_VISIBILITY_PRESET default)
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden)

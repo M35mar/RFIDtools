@@ -37,6 +37,7 @@ import com.farmacia.pm3android.pm3.BluetoothLink
 import com.farmacia.pm3android.pm3.BluetoothPermissions
 import com.farmacia.pm3android.pm3.Pm3Client
 import com.farmacia.pm3android.pm3.Pm3ConnectionState
+import com.farmacia.pm3android.pm3.Pm3Native
 import com.farmacia.pm3android.pm3.Pm3OperationService
 import com.farmacia.pm3android.pm3.Pm3PythonRunner
 import com.farmacia.pm3android.pm3.Pm3Resources
@@ -52,6 +53,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -65,13 +67,19 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /** One console line with a stable monotonic ID for O(1) LazyColumn diffing. */
 data class ConsoleLine(
     val id: Long,
     val raw: String,
-)
+) {
+    /** Lazily cached ANSI-stripped text so live search avoids re-running regexes. */
+    val plain: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        ConsoleAnsi.stripAnsi(raw)
+    }
+}
 
 data class Pm3DeviceInfo(
     val name: String,
@@ -90,9 +98,6 @@ data class Pm3DeviceInfo(
 class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
 
     private companion object {
-        const val MAX_CONSOLE_LINES = 5000
-        const val MAX_HISTORY = 100
-
         private const val BLUETOOTH_SCAN_MS = 15_000L
 
         /**
@@ -103,11 +108,6 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
          */
         private const val ABORT_GRACE_MS = 8_000L
 
-        /** Largest file the Data tab imports (dumps, traces, logs). */
-        private const val MAX_IMPORT_BYTES = 64L * 1024 * 1024
-
-        /** A settings backup is a few kilobytes; anything bigger is not one. */
-        private const val MAX_SETTINGS_CHARS = 256 * 1024
         private val NATIVE_BLUETOOTH_CONNECT =
             Regex("^hw\\s+connect\\s+(bt|ble):", RegexOption.IGNORE_CASE)
     }
@@ -115,6 +115,40 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
     private val client = Pm3Client(application)
     private val preferences = AppPreferences(application)
     private val updateManager = UpdateManager(application)
+
+    // A buffered channel, not a shared flow: an error emitted while no
+    // collector is active (rotation, screen change) must not disappear.
+    private val messageChannel = Channel<String>(Channel.BUFFERED)
+    val messages: Flow<String> = messageChannel.receiveAsFlow()
+
+    private val executionGate = ExecutionGate(
+        scope = viewModelScope,
+        abortGraceMs = ABORT_GRACE_MS,
+        onResetStop = { Pm3Native.resetStop() },
+        onStartForeground = { Pm3OperationService.start(getApplication()) },
+        onStopForeground = { Pm3OperationService.stop(getApplication()) },
+        onStuck = { notify(getApplication<Application>().getString(R.string.console_stuck)) },
+    )
+
+    private val consoleController = ConsoleController(
+        scope = viewModelScope,
+        historyFileProvider = { File(getApplication<Application>().filesDir, ".console-history") },
+    )
+
+    private val filesController = FilesController(
+        app = application,
+        scope = viewModelScope,
+        preferences = preferences,
+        notify = ::notify,
+    )
+
+    private val updateController = UpdateController(
+        app = application,
+        scope = viewModelScope,
+        preferences = preferences,
+        updateManager = updateManager,
+        notify = ::notify,
+    )
 
     val connectionState: StateFlow<Pm3ConnectionState> = client.state
     val connectLog: StateFlow<String> = client.connectLog
@@ -138,93 +172,28 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
     private val scannedBluetooth = ConcurrentHashMap<String, BluetoothDeviceInfo>()
     private var bluetoothScanJob: Job? = null
 
-    private val filesFlow = MutableStateFlow<List<Pm3File>>(emptyList())
-    val files: StateFlow<List<Pm3File>> = filesFlow
-
-    private val scriptsFlow = MutableStateFlow<List<Pm3Script>>(emptyList())
-    val scripts: StateFlow<List<Pm3Script>> = scriptsFlow
-
-    private val filesLoadingFlow = MutableStateFlow(false)
-    val filesLoading: StateFlow<Boolean> = filesLoadingFlow
-
-    private val fileOpBusyFlow = MutableStateFlow(false)
-    val fileOpBusy: StateFlow<Boolean> = fileOpBusyFlow
+    val files: StateFlow<List<Pm3File>> = filesController.files
+    val scripts: StateFlow<List<Pm3Script>> = filesController.scripts
+    val filesLoading: StateFlow<Boolean> = filesController.filesLoading
+    val fileOpBusy: StateFlow<Boolean> = filesController.fileOpBusy
 
     private val resourcesInstalledFlow = MutableStateFlow(
         Pm3Resources.isInstalled(application),
     )
     val resourcesInstalled: StateFlow<Boolean> = resourcesInstalledFlow
 
-    private val busyFlow = MutableStateFlow(false)
-    val busy: StateFlow<Boolean> = busyFlow
+    val busy: StateFlow<Boolean> = executionGate.busy
+    val lines: StateFlow<List<ConsoleLine>> = consoleController.lines
+    val consoleCount: StateFlow<Int> = consoleController.consoleCount
+    val history: StateFlow<List<String>> = consoleController.history
+    val lastResult: StateFlow<TagInfo?> = consoleController.lastResult
 
-    /** Console output, one entry per line with stable monotonic ID. */
-    private val linesFlow = MutableStateFlow<List<ConsoleLine>>(emptyList())
-    val lines: StateFlow<List<ConsoleLine>> = linesFlow
-
-    private val nextLineId = AtomicLong(1L)
-
-    /**
-     * Monotonic count of the lines ever appended. [lines] stops changing size
-     * once the 5000-line window is full, so the follow effect needs this
-     * counter, not the list size, to keep scrolling.
-     */
-    private val consoleCountFlow = MutableStateFlow(0)
-    val consoleCount: StateFlow<Int> = consoleCountFlow
-
-    /** Chunks arrive on IO threads and the UI appends too: serialise them. */
-    private val linesLock = Any()
-
-    /** Serialises history persistence so quick commands cannot race/truncate. */
-    private val historyLock = Any()
+    val updateState: StateFlow<UpdateState> = updateController.updateState
+    val updatePrompt: StateFlow<ReleaseInfo?> = updateController.updatePrompt
 
     /** True only while a user-initiated disconnect() is running. */
     @Volatile
     private var disconnecting = false
-
-    private var abortGraceJob: Job? = null
-
-    private val historyFlow = MutableStateFlow<List<String>>(emptyList())
-    val history: StateFlow<List<String>> = historyFlow
-
-    /** Structured summary of the last command, null when it is not a tag read. */
-    private val lastResultFlow = MutableStateFlow<TagInfo?>(null)
-    val lastResult: StateFlow<TagInfo?> = lastResultFlow
-
-    // A buffered channel, not a shared flow: an error emitted while no
-    // collector is active (rotation, screen change) must not disappear.
-    private val messageChannel = Channel<String>(Channel.BUFFERED)
-    val messages: Flow<String> = messageChannel.receiveAsFlow()
-
-    private val updateStateFlow = MutableStateFlow<UpdateState>(UpdateState.Idle)
-    val updateState: StateFlow<UpdateState> = updateStateFlow
-
-    /** Release to show in the startup dialog; null once dismissed. */
-    private val updatePromptFlow = MutableStateFlow<ReleaseInfo?>(null)
-    val updatePrompt: StateFlow<ReleaseInfo?> = updatePromptFlow
-
-    private var updateJob: Job? = null
-
-    /**
-     * Held for the whole native call. The embedded client accepts one command
-     * at a time, so this mutex, not the UI flag, is what prevents a second
-     * command from starting while the previous native call is still running.
-     */
-    private val execMutex = Mutex()
-
-    var execJob: Job? = null
-        private set
-
-    // Streamed output arrives in arbitrary chunks: complete lines are flushed
-    // to the log while the tail waits for the next chunk or the command end.
-    private val streamBuffer = ConsoleLineBuffer()
-
-    // The command history survives a restart; the dot prefix keeps the file out
-    // of the Data tab. The content is replaced on every command, so a crash can
-    // only lose the lines added since the last command.
-    private val historyFile: File by lazy {
-        File(getApplication<Application>().filesDir, ".console-history")
-    }
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -283,16 +252,7 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     init {
-        // Restore the saved history off the main thread; a missing or unreadable
-        // file just means an empty history.
-        viewModelScope.launch(Dispatchers.IO) {
-            val saved = runCatching {
-                historyFile.takeIf { it.isFile }?.readLines()?.takeLast(MAX_HISTORY)
-            }.getOrNull()
-            if (!saved.isNullOrEmpty()) {
-                historyFlow.value = saved
-            }
-        }
+        consoleController.loadHistory()
         // BLE and socket losses have no Android broadcast: the client reports
         // them, and the console has to stop waiting for a command that will
         // never return.
@@ -382,7 +342,7 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
     fun setConnectionMode(mode: ConnectionMode) {
         if (mode == preferences.settings.value.connectionMode) return
         // Transport changes only while idle: the native client owns one link.
-        if (busyFlow.value || connectionState.value != Pm3ConnectionState.DISCONNECTED) return
+        if (busy.value || connectionState.value != Pm3ConnectionState.DISCONNECTED) return
         stopBluetoothScan()
         preferences.setConnectionMode(mode)
         if (mode == ConnectionMode.BLUETOOTH) refreshBluetooth()
@@ -485,52 +445,10 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun refreshFiles() {
-        if (filesLoadingFlow.value) return
-        filesLoadingFlow.value = true
-        val home = Pm3Resources.home(getApplication())
-        viewModelScope.launch {
-            try {
-                val list = withContext(Dispatchers.IO) {
-                    home.walkTopDown()
-                        .onEnter { dir -> shouldEnter(dir, home) }
-                        .filter { it.isFile }
-                        .mapNotNull { file ->
-                            val relative = file.relativeTo(home).path.replace('\\', '/')
-                            if (!Pm3FileFilter.isVisible(relative)) {
-                                null
-                            } else {
-                                Pm3File(
-                                    file = file,
-                                    relativePath = relative,
-                                    size = file.length(),
-                                    lastModified = file.lastModified(),
-                                    category = Pm3FileFilter.categoryOf(relative),
-                                )
-                            }
-                        }
-                        .sortedWith(
-                            compareByDescending<Pm3File> { it.lastModified }
-                                .thenBy { it.relativePath },
-                        )
-                        .toList()
-                }
-                filesFlow.value = list
-            } catch (t: CancellationException) {
-                throw t
-            } catch (t: Throwable) {
-                notify(getApplication<Application>().getString(
-                    R.string.files_refresh_failed,
-                    errorText(t),
-                ))
-            } finally {
-                filesLoadingFlow.value = false
-            }
-        }
-    }
+    fun refreshFiles() = filesController.refreshFiles()
 
     fun connect() {
-        if (busyFlow.value || connectionState.value == Pm3ConnectionState.CONNECTED) {
+        if (busy.value || connectionState.value == Pm3ConnectionState.CONNECTED) {
             return
         }
         val settings = preferences.settings.value
@@ -548,7 +466,11 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnect() {
-        if (busyFlow.value) return
+        if (connectionState.value == Pm3ConnectionState.CONNECTING) {
+            cancelActiveConnect()
+            return
+        }
+        if (busy.value) return
         submitWork {
             disconnecting = true
             try {
@@ -565,7 +487,7 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
     fun runCommand(cmd: String): Boolean {
         val command = cmd.trim()
         if (command.isEmpty() ||
-            busyFlow.value ||
+            busy.value ||
             connectionState.value != Pm3ConnectionState.CONNECTED
         ) {
             return false
@@ -586,7 +508,7 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
         }
         appendLine("> $command")
         addHistory(command)
-        lastResultFlow.value = null
+        consoleController.setLastResult(null)
         return submitWork(foreground = true) {
             val captured = StringBuilder()
             try {
@@ -596,9 +518,11 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 captured.append(output)
                 appendChunk(output, flush = true)
-                lastResultFlow.value = TagParsers.parse(
-                    command,
-                    ConsoleAnsi.stripAnsi(captured.toString()),
+                consoleController.setLastResult(
+                    TagParsers.parse(
+                        command,
+                        ConsoleAnsi.stripAnsi(captured.toString()),
+                    ),
                 )
             } catch (t: CancellationException) {
                 throw t
@@ -645,163 +569,34 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
      * the native call returns.
      */
     fun stopCurrent(): Boolean {
-        if (!busyFlow.value) return false
+        if (connectionState.value == Pm3ConnectionState.CONNECTING) {
+            cancelActiveConnect()
+            return true
+        }
+        if (!busy.value) return false
         appendLine(getApplication<Application>().getString(R.string.console_stopping))
         client.requestStop()
         return true
     }
 
-    fun clearConsole() {
-        synchronized(linesLock) {
-            streamBuffer.clear()
-            linesFlow.value = emptyList()
-        }
-        lastResultFlow.value = null
+    private fun cancelActiveConnect() {
+        appendLine(getApplication<Application>().getString(R.string.console_stopping))
+        executionGate.cancelActive { client.cancelConnect() }
     }
 
-    fun clearHistory() {
-        historyFlow.value = emptyList()
-        persistHistory(emptyList())
-    }
+    fun clearConsole() = consoleController.clearConsole()
 
-    fun deleteFile(entry: Pm3File) {
-        val home = Pm3Resources.home(getApplication())
-        if (!Pm3FileFilter.isVisible(entry.relativePath) ||
-            !Pm3FileFilter.isInsideHome(home, entry.file)
-        ) {
-            notify(getApplication<Application>().getString(R.string.files_protected))
-            return
-        }
-        fileOpBusyFlow.value = true
-        viewModelScope.launch {
-            try {
-                val deleted = withContext(Dispatchers.IO) { entry.file.delete() }
-                if (deleted) {
-                    notify(getApplication<Application>().getString(R.string.files_deleted))
-                    refreshFiles()
-                } else {
-                    notify(
-                        getApplication<Application>().getString(
-                            R.string.files_delete_failed,
-                            entry.file.name,
-                        ),
-                    )
-                }
-            } catch (t: CancellationException) {
-                throw t
-            } catch (t: Throwable) {
-                notify(
-                    getApplication<Application>().getString(
-                        R.string.files_delete_failed,
-                        entry.file.name,
-                    ),
-                )
-            } finally {
-                fileOpBusyFlow.value = false
-            }
-        }
-    }
+    fun clearHistory() = consoleController.clearHistory()
 
-    fun importFile(uri: Uri) {
-        fileOpBusyFlow.value = true
-        val app = getApplication<Application>()
-        viewModelScope.launch {
-            try {
-                val target = withContext(Dispatchers.IO) {
-                    val home = Pm3Resources.home(app)
-                    val displayName = queryDisplayName(uri) ?: "import-${System.currentTimeMillis()}.bin"
-                    val safeName = sanitizeFileName(displayName)
-                    val input = app.contentResolver.openInputStream(uri)
-                        ?: throw IOException(app.getString(R.string.common_input_unavailable))
-                    // The destination is created exclusively, so two imports
-                    // with the same name cannot write the same file, and a
-                    // failed copy leaves no partial file behind.
-                    val destination = createExclusiveTarget(home, safeName)
-                    try {
-                        input.use { source ->
-                            destination.outputStream().buffered().use { sink ->
-                                copyLimited(source, sink)
-                            }
-                        }
-                    } catch (t: Throwable) {
-                        destination.delete()
-                        throw t
-                    }
-                    destination
-                }
-                notify(app.getString(R.string.files_imported, target.name))
-                refreshFiles()
-            } catch (t: CancellationException) {
-                throw t
-            } catch (t: Throwable) {
-                notify(app.getString(R.string.files_import_failed, errorText(t)))
-            } finally {
-                fileOpBusyFlow.value = false
-            }
-        }
-    }
+    fun deleteFile(entry: Pm3File) = filesController.deleteFile(entry)
 
-    fun refreshScripts() {
-        val app = getApplication<Application>()
-        viewModelScope.launch {
-            try {
-                scriptsFlow.value = withContext(Dispatchers.IO) {
-                    Pm3ScriptStore.list(app)
-                }
-            } catch (t: CancellationException) {
-                throw t
-            } catch (_: Throwable) {
-                scriptsFlow.value = emptyList()
-            }
-        }
-    }
+    fun importFile(uri: Uri) = filesController.importFile(uri)
 
-    fun importScript(uri: Uri) {
-        fileOpBusyFlow.value = true
-        val app = getApplication<Application>()
-        viewModelScope.launch {
-            try {
-                val name = withContext(Dispatchers.IO) {
-                    queryDisplayName(uri)
-                        ?: throw IOException(app.getString(R.string.common_input_unavailable))
-                }
-                val imported = withContext(Dispatchers.IO) {
-                    val input = app.contentResolver.openInputStream(uri)
-                        ?: throw IOException(app.getString(R.string.common_input_unavailable))
-                    Pm3ScriptStore.import(app, name, input)
-                }
-                notify(app.getString(R.string.scripts_imported, imported.name))
-                refreshScripts()
-            } catch (t: CancellationException) {
-                throw t
-            } catch (t: Throwable) {
-                notify(app.getString(R.string.scripts_import_failed, errorText(t)))
-            } finally {
-                fileOpBusyFlow.value = false
-            }
-        }
-    }
+    fun refreshScripts() = filesController.refreshScripts()
 
-    fun deleteScript(script: Pm3Script) {
-        val app = getApplication<Application>()
-        viewModelScope.launch {
-            try {
-                val deleted = withContext(Dispatchers.IO) {
-                    Pm3ScriptStore.delete(app, script)
-                }
-                if (deleted) {
-                    notify(app.getString(R.string.scripts_deleted))
-                    refreshScripts()
-                } else {
-                    notify(app.getString(R.string.scripts_delete_failed, script.name))
-                }
-            } catch (t: CancellationException) {
-                throw t
-            } catch (t: Throwable) {
-                notify(app.getString(R.string.scripts_delete_failed, script.name))
-            }
-        }
-    }
+    fun importScript(uri: Uri) = filesController.importScript(uri)
+
+    fun deleteScript(script: Pm3Script) = filesController.deleteScript(script)
 
     /**
      * Runs a user script through the normal console path. Arguments are kept
@@ -827,12 +622,12 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
         arguments: String,
         command: String,
     ): Boolean {
-        if (busyFlow.value || connectionState.value != Pm3ConnectionState.CONNECTED) {
+        if (busy.value || connectionState.value != Pm3ConnectionState.CONNECTED) {
             return false
         }
         appendLine("> $command")
         addHistory(command)
-        lastResultFlow.value = null
+        consoleController.setLastResult(null)
         val app = getApplication<Application>()
         return submitWork(foreground = true) {
             try {
@@ -889,92 +684,20 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
         return script to arguments
     }
 
-    fun exportFile(uri: Uri, entry: Pm3File) {
-        fileOpBusyFlow.value = true
-        val app = getApplication<Application>()
-        viewModelScope.launch {
-            try {
-                withContext(Dispatchers.IO) {
-                    val output = app.contentResolver.openOutputStream(uri)
-                        ?: throw IOException(app.getString(R.string.common_output_unavailable))
-                    output.use { sink ->
-                        entry.file.inputStream().use { source -> source.copyTo(sink) }
-                    }
-                }
-                notify(app.getString(R.string.files_exported))
-            } catch (t: CancellationException) {
-                throw t
-            } catch (t: Throwable) {
-                notify(app.getString(R.string.files_export_failed, errorText(t)))
-            } finally {
-                fileOpBusyFlow.value = false
-            }
-        }
-    }
+    fun exportFile(uri: Uri, entry: Pm3File) = filesController.exportFile(uri, entry)
 
-    fun backupSettings(uri: Uri) {
-        fileOpBusyFlow.value = true
-        val app = getApplication<Application>()
-        viewModelScope.launch {
-            try {
-                withContext(Dispatchers.IO) {
-                    val output = app.contentResolver.openOutputStream(uri)
-                        ?: throw IOException(app.getString(R.string.common_output_unavailable))
-                    output.bufferedWriter().use { it.write(preferences.backupJson()) }
-                }
-                notify(app.getString(R.string.settings_backup_done))
-            } catch (t: CancellationException) {
-                throw t
-            } catch (t: Throwable) {
-                notify(app.getString(R.string.settings_backup_failed, errorText(t)))
-            } finally {
-                fileOpBusyFlow.value = false
-            }
-        }
-    }
+    fun backupSettings(uri: Uri) = filesController.backupSettings(uri)
 
-    fun restoreSettings(uri: Uri) {
-        fileOpBusyFlow.value = true
-        val app = getApplication<Application>()
-        viewModelScope.launch {
-            try {
-                withContext(Dispatchers.IO) {
-                    val input = app.contentResolver.openInputStream(uri)
-                        ?: throw IOException(app.getString(R.string.common_input_unavailable))
-                    val text = input.bufferedReader().use { reader ->
-                        val builder = StringBuilder()
-                        val buffer = CharArray(8 * 1024)
-                        while (true) {
-                            val read = reader.read(buffer)
-                            if (read < 0) break
-                            builder.append(buffer, 0, read)
-                            if (builder.length > MAX_SETTINGS_CHARS) {
-                                throw IOException(app.getString(R.string.error_settings_too_large))
-                            }
-                        }
-                        builder.toString()
-                    }
-                    preferences.restoreJson(text)
-                }
-                notify(app.getString(R.string.settings_restore_done))
-            } catch (t: CancellationException) {
-                throw t
-            } catch (t: Throwable) {
-                notify(app.getString(R.string.settings_restore_failed, errorText(t)))
-            } finally {
-                fileOpBusyFlow.value = false
-            }
-        }
-    }
+    fun restoreSettings(uri: Uri) = filesController.restoreSettings(uri)
 
     fun resetResources() {
+        val app = getApplication<Application>()
         if (connectionState.value != Pm3ConnectionState.DISCONNECTED) {
-            notify(getApplication<Application>().getString(R.string.settings_resources_busy))
+            notify(app.getString(R.string.settings_resources_busy))
             return
         }
-        fileOpBusyFlow.value = true
-        val app = getApplication<Application>()
-        viewModelScope.launch {
+        val accepted = submitWork {
+            filesController.beginFileOp()
             try {
                 client.resetResources()
                 refreshResourcesState()
@@ -984,8 +707,11 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
             } catch (t: Throwable) {
                 notify(t.message ?: t.javaClass.simpleName)
             } finally {
-                fileOpBusyFlow.value = false
+                filesController.endFileOp()
             }
+        }
+        if (!accepted) {
+            notify(app.getString(R.string.settings_resources_busy))
         }
     }
 
@@ -1000,7 +726,7 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
             appendLine("client commit: ${BuildConfig.PM3_CLIENT_COMMIT}")
             appendLine("connection: ${connectionState.value}")
             appendLine("transport: ${client.transport.value ?: "-"}")
-            appendLine("busy: ${busyFlow.value}")
+            appendLine("busy: ${busy.value}")
             appendLine("android: ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT})")
             appendLine("device: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
             appendLine("home: ${Pm3Resources.home(app).absolutePath}")
@@ -1044,125 +770,13 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
     // In-app updates
     // -----------------------------------------------------------------------
 
-    fun checkForUpdates(manual: Boolean) {
-        val current = updateStateFlow.value
-        if (current is UpdateState.Checking || current is UpdateState.Downloading) return
-        updateJob?.cancel()
-        updateStateFlow.value = UpdateState.Checking
-        val app = getApplication<Application>()
-        updateJob = viewModelScope.launch {
-            try {
-                when (val result = updateManager.check(
-                    BuildConfig.VERSION_NAME,
-                    BuildConfig.APPLICATION_ID,
-                )) {
-                    is ReleaseCheck.Newer -> {
-                        updateStateFlow.value = UpdateState.Available(result.release)
-                        if (!manual &&
-                            preferences.lastNotifiedUpdateVersion() != result.release.versionName
-                        ) {
-                            updatePromptFlow.value = result.release
-                        }
-                    }
+    fun checkForUpdates(manual: Boolean) = updateController.checkForUpdates(manual)
 
-                    is ReleaseCheck.Current ->
-                        updateStateFlow.value = UpdateState.UpToDate(BuildConfig.VERSION_NAME)
+    fun dismissUpdatePrompt() = updateController.dismissUpdatePrompt()
 
-                    is ReleaseCheck.Incompatible -> {
-                        // Debug builds are not published as release assets, so
-                        // an automatic check there is not a user-facing error.
-                        updateStateFlow.value = if (manual) {
-                            UpdateState.Error(
-                                app.getString(
-                                    R.string.update_no_asset,
-                                    result.release.versionName,
-                                ),
-                            )
-                        } else {
-                            UpdateState.Idle
-                        }
-                    }
-                }
-            } catch (t: CancellationException) {
-                updateStateFlow.value = UpdateState.Idle
-                throw t
-            } catch (t: Throwable) {
-                if (manual) {
-                    updateStateFlow.value = UpdateState.Error(errorText(t))
-                } else {
-                    // A background check must never bother the user with a
-                    // snackbar when the phone is offline or GitHub is down.
-                    updateStateFlow.value = UpdateState.Idle
-                }
-            }
-        }
-    }
+    fun downloadUpdate() = updateController.downloadUpdate()
 
-    fun dismissUpdatePrompt() {
-        updatePromptFlow.value?.let { preferences.markUpdateNotified(it.versionName) }
-        updatePromptFlow.value = null
-    }
-
-    fun downloadUpdate() {
-        val available = updateStateFlow.value as? UpdateState.Available ?: return
-        val asset = available.release.asset ?: return
-        if (updateStateFlow.value is UpdateState.Downloading) return
-        updateJob?.cancel()
-        updateStateFlow.value = UpdateState.Downloading(
-            release = available.release,
-            bytesRead = 0L,
-            totalBytes = asset.sizeBytes,
-        )
-        val app = getApplication<Application>()
-        notify(app.getString(R.string.update_download_started))
-        updateJob = viewModelScope.launch {
-            try {
-                val file = updateManager.download(asset) { read, total ->
-                    updateStateFlow.value = UpdateState.Downloading(
-                        release = available.release,
-                        bytesRead = read,
-                        totalBytes = total,
-                    )
-                }
-                updateStateFlow.value = UpdateState.Ready(available.release, file)
-                installUpdate()
-            } catch (t: CancellationException) {
-                updateStateFlow.value = UpdateState.Available(available.release)
-                throw t
-            } catch (t: Throwable) {
-                updateStateFlow.value = UpdateState.Error(errorText(t))
-                notify(app.getString(R.string.update_download_failed, errorText(t)))
-            }
-        }
-    }
-
-    fun installUpdate() {
-        val ready = updateStateFlow.value as? UpdateState.Ready ?: return
-        val app = getApplication<Application>()
-        ApkInstaller.check(app, ready.file)?.let { rejection ->
-            val message = app.getString(
-                when (rejection) {
-                    ApkInstaller.Rejection.NOT_OUR_APP -> R.string.update_reject_package
-                    ApkInstaller.Rejection.NOT_NEWER -> R.string.update_reject_older
-                    ApkInstaller.Rejection.SIGNATURE_MISMATCH -> R.string.update_reject_signature
-                },
-            )
-            ready.file.delete()
-            updateStateFlow.value = UpdateState.Error(message)
-            notify(message)
-            return
-        }
-        if (!ApkInstaller.canInstall(app)) {
-            updateStateFlow.value = ready.copy(needsPermission = true)
-            notify(app.getString(R.string.update_permission_message))
-            ApkInstaller.openInstallPermission(app)
-            return
-        }
-        if (!ApkInstaller.install(app, ready.file)) {
-            updateStateFlow.value = ready.copy(needsPermission = true)
-            notify(app.getString(R.string.update_install_failed))
-        }
-    }
+    fun installUpdate() = updateController.installUpdate()
 
     fun notify(text: String) {
         messageChannel.trySend(text)
@@ -1187,221 +801,22 @@ class Pm3ViewModel(application: Application) : AndroidViewModel(application) {
         resourcesInstalledFlow.value = Pm3Resources.isInstalled(getApplication())
     }
 
-    private fun shouldEnter(dir: File, home: File): Boolean {
-        val relative = dir.relativeTo(home).path.replace('\\', '/')
-        if (relative == ".proxmark3") return true
-        if (relative.startsWith(".proxmark3/")) {
-            return relative == ".proxmark3/logs" ||
-                relative.startsWith(".proxmark3/logs/") ||
-                relative == ".proxmark3/traces" ||
-                relative.startsWith(".proxmark3/traces/")
-        }
-        return true
-    }
-
-    private fun queryDisplayName(uri: Uri): String? {
-        val resolver = getApplication<Application>().contentResolver
-        return resolver.query(
-            uri,
-            arrayOf(OpenableColumns.DISPLAY_NAME),
-            null,
-            null,
-            null,
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (index >= 0) cursor.getString(index) else null
-            } else {
-                null
-            }
-        }
-    }
-
-    private fun sanitizeFileName(name: String): String {
-        val invalid = "\\/:*?\"<>|"
-        val cleaned = buildString {
-            for (char in name) {
-                append(if (char in invalid || char.code < 0x20) '_' else char)
-            }
-        }
-            .trim()
-            .trimStart('.')
-            .take(128)
-        return cleaned.ifBlank { "import-${System.currentTimeMillis()}.bin" }
-    }
-
-    /**
-     * Creates the destination with CREATE_NEW semantics: the name is claimed
-     * atomically, so the exists()/write race of the previous version is gone.
-     */
-    private fun createExclusiveTarget(home: File, name: String): File {
-        val dot = name.lastIndexOf('.')
-        val stem = if (dot > 0) name.substring(0, dot) else name
-        val extension = if (dot > 0) name.substring(dot) else ""
-        var counter = 1
-        while (true) {
-            val candidate = if (counter == 1) {
-                File(home, name)
-            } else {
-                File(home, "$stem-$counter$extension")
-            }
-            if (candidate.createNewFile()) return candidate
-            counter++
-            if (counter > 1_000) {
-                throw IOException(
-                    getApplication<Application>().getString(R.string.error_no_free_filename, name),
-                )
-            }
-        }
-    }
-
-    /** Copies a stream with a hard size limit, so a huge file cannot fill the disk. */
-    private fun copyLimited(source: InputStream, sink: OutputStream) {
-        val buffer = ByteArray(64 * 1024)
-        var total = 0L
-        while (true) {
-            val read = source.read(buffer)
-            if (read < 0) break
-            total += read
-            if (total > MAX_IMPORT_BYTES) {
-                throw IOException(
-                    getApplication<Application>().getString(
-                        R.string.error_file_too_large,
-                        (MAX_IMPORT_BYTES / (1024 * 1024)).toInt(),
-                    ),
-                )
-            }
-            sink.write(buffer, 0, read)
-        }
-    }
-
     private fun errorText(t: Throwable): String =
         t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
-
 
     private fun submitWork(
         foreground: Boolean = false,
         block: suspend () -> Unit,
-    ): Boolean {
-        // The mutex is the source of truth, not the UI flag: it is released
-        // only when the previous native call really returns, so a link abort
-        // that unblocks the UI cannot also let a second command start.
-        if (!execMutex.tryLock()) {
-            if (!busyFlow.value) {
-                notify(getApplication<Application>().getString(R.string.console_stuck))
-            }
-            return false
-        }
-        abortGraceJob?.cancel()
-        abortGraceJob = null
-        busyFlow.value = true
-        val app = getApplication<Application>()
-        if (foreground) {
-            runCatching { Pm3OperationService.start(app) }
-        }
-        execJob = viewModelScope.launch {
-            try {
-                block()
-            } finally {
-                abortGraceJob?.cancel()
-                abortGraceJob = null
-                busyFlow.value = false
-                execMutex.unlock()
-                if (foreground) {
-                    runCatching { Pm3OperationService.stop(app) }
-                }
-            }
-        }
-        return true
-    }
+    ): Boolean = executionGate.submit(foreground = foreground, block = block)
 
-    /**
-     * Aborts the native call after a link loss and, when it does not return
-     * within [ABORT_GRACE_MS], re-enables the UI. The exec mutex stays held by
-     * the wedged job so no second native command can overlap it.
-     */
-    private fun abortExecution() {
-        val currentExec = execJob
-        viewModelScope.launch(Dispatchers.IO) { runCatching { client.abortNow() } }
-        abortGraceJob?.cancel()
-        abortGraceJob = viewModelScope.launch {
-            delay(ABORT_GRACE_MS)
-            if (busyFlow.value && execJob === currentExec) {
-                busyFlow.value = false
-                notify(getApplication<Application>().getString(R.string.console_stuck))
-            }
-        }
-    }
+    private fun abortExecution() = executionGate.abortExecution { client.abortNow() }
 
-    private fun addHistory(command: String) {
-        val current = historyFlow.value
-        if (current.lastOrNull() == command) return
-        val updated = (current + command).takeLast(MAX_HISTORY)
-        historyFlow.value = updated
-        persistHistory(updated)
-    }
+    private fun addHistory(command: String) = consoleController.addHistory(command)
 
-    private fun persistHistory(history: List<String>) {
-        val file = historyFile
-        val snapshot = history.joinToString("\n")
-        viewModelScope.launch(Dispatchers.IO) {
-            synchronized(historyLock) {
-                runCatching {
-                    val tmp = File(file.parentFile, "${file.name}.tmp")
-                    tmp.writeText(snapshot)
-                    if (!tmp.renameTo(file)) {
-                        file.writeText(snapshot)
-                        tmp.delete()
-                    }
-                }
-            }
-        }
-    }
+    private fun appendLine(line: String) = consoleController.appendLine(line)
 
-    private fun appendLines(added: List<String>) {
-        if (added.isEmpty()) return
-        synchronized(linesLock) {
-            val wrapped = added.map { ConsoleLine(nextLineId.getAndIncrement(), it) }
-            val current = linesFlow.value
-            val combinedSize = current.size + wrapped.size
-            val next = if (combinedSize <= MAX_CONSOLE_LINES) {
-                ArrayList<ConsoleLine>(combinedSize).apply {
-                    addAll(current)
-                    addAll(wrapped)
-                }
-            } else {
-                val drop = combinedSize - MAX_CONSOLE_LINES
-                ArrayList<ConsoleLine>(MAX_CONSOLE_LINES).apply {
-                    if (drop < current.size) {
-                        addAll(current.subList(drop, current.size))
-                        addAll(wrapped)
-                    } else {
-                        addAll(wrapped.subList(drop - current.size, wrapped.size))
-                    }
-                }
-            }
-            linesFlow.value = next
-            consoleCountFlow.value += wrapped.size
-        }
-    }
+    private fun appendQuietly(text: String) = consoleController.appendQuietly(text)
 
-    private fun appendLine(line: String) {
-        appendLines(listOf(line))
-    }
-
-    /** Adds each non-empty line of a console output chunk. */
-    private fun appendQuietly(text: String) {
-        if (text.isBlank()) return
-        val toAdd = text.split('\n')
-            .map { it.trimEnd('\r') }
-            .dropLastWhile { it.isEmpty() }
-        if (toAdd.any { it.isNotEmpty() }) {
-            appendLines(toAdd)
-        }
-    }
-
-    /** Adds the complete lines carried by a streamed chunk. */
-    private fun appendChunk(text: String, flush: Boolean = false) {
-        appendLines(streamBuffer.append(text, flush))
-    }
+    private fun appendChunk(text: String, flush: Boolean = false) =
+        consoleController.appendChunk(text, flush)
 }

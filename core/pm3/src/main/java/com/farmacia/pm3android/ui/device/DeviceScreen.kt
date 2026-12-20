@@ -44,7 +44,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -86,14 +86,14 @@ fun DeviceScreen(viewModel: Pm3ViewModel) {
 
 @Composable
 private fun DeviceOverview(viewModel: Pm3ViewModel) {
-    val device by viewModel.device.collectAsState()
-    val connectionState by viewModel.connectionState.collectAsState()
-    val busy by viewModel.busy.collectAsState()
-    val connectLog by viewModel.connectLog.collectAsState()
-    val settings by viewModel.settings.collectAsState()
-    val bluetoothDevices by viewModel.bluetoothDevices.collectAsState()
-    val bluetoothScanning by viewModel.bluetoothScanning.collectAsState()
-    val bluetoothState by viewModel.bluetoothState.collectAsState()
+    val device by viewModel.device.collectAsStateWithLifecycle()
+    val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val busy by viewModel.busy.collectAsStateWithLifecycle()
+    val connectLog by viewModel.connectLog.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val bluetoothDevices by viewModel.bluetoothDevices.collectAsStateWithLifecycle()
+    val bluetoothScanning by viewModel.bluetoothScanning.collectAsStateWithLifecycle()
+    val bluetoothState by viewModel.bluetoothState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val connectionLogTitle = stringResource(R.string.device_connection_log)
     val diagnosticsTitle = stringResource(R.string.device_diagnostics)

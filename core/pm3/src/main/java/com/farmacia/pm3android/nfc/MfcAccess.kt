@@ -167,6 +167,17 @@ object MfcAccess {
         }
 
     /**
+     * True when the sector trailer access bits allow reading Key B in plain
+     * bytes (conditions `000`, `001`, `010`). In all other conditions the card
+     * masks Key B to zeroes on READ and Key B must be verified via AUTH instead.
+     */
+    fun isKeyBReadable(access: ByteArray): Boolean =
+        when (condition(access, 3)) {
+            0x00, 0x01, 0x02 -> true
+            else -> false
+        }
+
+    /**
      * Encodes the four 3-bit access conditions (`0..7` for groups 0, 1, 2 and
      * the sector trailer group 3) plus [gpb] into a valid 4-byte trailer slice
      * `[b6, b7, b8, gpb]`.

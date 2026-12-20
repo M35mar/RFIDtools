@@ -6,7 +6,7 @@ Documento tecnico di riferimento, architettura, invarianti di qualità e piano e
 
 ## 1. Panoramica del Progetto
 
-**RFIDtools** (`com.farmacia.pm3android`, `versionName 2.5.0`, `versionCode 25000`, licenza `GPL-3.0-or-later`) è un client Android nativo per **Proxmark3** (fork Iceman `RfidResearchGroup/proxmark3`) con **NFC Toolkit** standalone integrato.
+**RFIDtools** (`com.farmacia.pm3android`, `versionName 2.5.1`, `versionCode 25010`, licenza `GPL-3.0-or-later`) è un client Android nativo per **Proxmark3** (fork Iceman `RfidResearchGroup/proxmark3`) con **NFC Toolkit** standalone integrato.
 
 ### Capacità principali
 - **Client Proxmark3 in-process**: compilato in `libpm3android.so` (`arm64-v8a`), nessun Termux, nessun processo esterno.
@@ -191,7 +191,7 @@ Lista prioritaria dei problemi verificati nel codice attuale:
 - [x] Fix Coroutines (`Pm3Client.kt`: `NonCancellable` in `connect()` e `exec()`, `nativeAbort()` in `abortNow()`; `Pm3ViewModel.kt`: `disconnecting` dedicato per `abortBluetoothIfActive()`, cancellazione `abortGraceJob`, `clearConsole()` sotto `linesLock`, `persistHistory()` atomico, `stripAnsi()` prima di `TagParsers.parse()`).
 - [x] Fix Python (`pm3.py`: implementato `grabbed_output`), Bluetooth Connect in `ConsoleScreen.kt`, e protocollo FeliCa Type 3 (`FelicaProbe.kt` + `HfProbeTest.kt`).
 - [x] Ottimizzazioni P1: `UsbCdc.kt` (Binder IPC solo su timeout/errore), `ConsoleLineBuffer.kt` (O(N)), `UpdateManager.kt` (SHA-256 inline, cap streaming, HTTPS redirect check, progress throttle), `Common.kt` (`shareText()` via `FileProvider` >100 KB), `NfcRestoreViewModel.kt` (cap 2 MB key file), `SettingsScreen.kt` (caricamento licenze lazy su `Dispatchers.IO`).
-- [ ] Isolare `prepare-pm3.sh` in una directory sotto `build/` per non sporcare il submodulo git e restringere `file_paths.xml` alle sole sottocartelle condivisibili.
+- [x] Isolare `prepare-pm3.sh` in una directory sotto `build/` per non sporcare il submodulo git e restringere `file_paths.xml` alle sole sottocartelle condivisibili.
 
 ### Fase 2 — Console PC-Fidelity, Scripting Interattivo & Redesign UI (Completata)
 - [x] **Console PC-Fidelity & Workflow Unificato**:
@@ -207,14 +207,15 @@ Lista prioritaria dei problemi verificati nel codice attuale:
   - **Nuovo strumento NDEF Writer / Formatter (`NdefBuilder.kt`, `NdefWriterViewModel.kt`, `NdefWriterScreen.kt`)**: scrittura URL/URI (con compressione prefissi), Testo UTF-8, credenziali Wi-Fi (WSC TLV), Cancella NDEF, formattazione automatica tag vergini (`NdefFormatable`) e read-back verification obbligatoria.
   - **Console APDU potenziata (`ApduConsoleScreen.kt`)**: 7 preset rapidi 1-tap (PPSE, NDEF, DESFire GetVersion/Next, eMRTD, Get Challenge, Calypso), colorazione SW per esito (`9000`/`9100` verde, `61xx`/`91AF` ciano, errori rosso), copia log con 1 tap.
 
-### Fase 3 — Refactoring Architetturale & Protocolli (Sprint 3)
-- [ ] **Decomporre `Pm3ViewModel.kt` (~1300 righe)** in componenti modulari:
-  - `DeviceConnectionController`, `ConsoleController`, `FilesRepository`, `ScriptsRepository`, `UpdateController`.
+### Fase 3 — Refactoring Architetturale & Protocolli (Completata)
+- [x] **Decomporre `Pm3ViewModel.kt` (~1456 → ~820 righe)** in componenti modulari:
+  - `ExecutionGate`, `ConsoleController`, `FilesController`, `UpdateController` (con unit test JVM dedicati) + `Pm3OverlayHost` e `collectAsStateWithLifecycle()`.
 - [ ] Completare verifica ISO 14443-3 per 7-byte UID in `MagicUidLayout.kt`.
 - [ ] Validare su hardware reale tutti i punti `untested on hardware` in `docs/audit-2026-11.md` (BLE GATT, USB backoff, NFC pause-abort e backup).
 
-### Fase 4 — Qualità Continua & Distribuzione su Larga Scala (Continuativa)
-- [ ] Aggiungere **ktlint** / **detekt** + check automatico di parità chiavi `strings.xml` (EN/IT) in `.github/workflows/android.yml`.
+### Fase 4 — Qualità Continua & Distribuzione su Larga Scala (In corso)
+- [x] Check automatico di parità chiavi `strings.xml` (EN/IT), verifica allineamento ELF 16 KB / `JNI_OnLoad`, pin SHA Actions e separazione permessi CI in `.github/workflows/android.yml`.
+- [ ] Aggiungere **ktlint** / **detekt** in `.github/workflows/android.yml`.
 - [ ] Aggiungere **Compose UI Test** (`createComposeRule`) per flussi critici: conferme distruttive, restore NFC, hex editor, console rendering ANSI.
 - [ ] Aggiungere esportazione **Diagnostic Bundle** anonimizzato (escludendo dump/chiavi) e schermata di recovery guidata in caso di native stuck.
 

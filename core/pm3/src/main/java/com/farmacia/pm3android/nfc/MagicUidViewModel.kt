@@ -249,7 +249,7 @@ class MagicUidViewModel(application: Application) : AndroidViewModel(application
         getApplication<Application>().getString(message)
 
     private fun errorText(t: Throwable): String =
-        t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+        NfcErrorFormatter.format(getApplication(), t)
 
     private fun Char.isHexDigit(): Boolean =
         this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'

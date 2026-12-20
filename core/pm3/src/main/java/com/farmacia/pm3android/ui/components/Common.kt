@@ -259,6 +259,37 @@ fun copyText(context: Context, text: String) {
 }
 
 private const val MAX_INLINE_SHARE_CHARS = 100_000
+private const val SHARED_CACHE_MAX_AGE_MS = 60L * 60 * 1000
+
+/**
+ * Stages [source] inside `cacheDir/shared/` so FileProvider never has to expose
+ * the app's private `filesDir`. Stale staged files older than an hour are pruned.
+ */
+fun stageFileForShare(context: Context, source: File): File {
+    val dir = File(context.cacheDir, "shared").apply { mkdirs() }
+    val cutoff = System.currentTimeMillis() - SHARED_CACHE_MAX_AGE_MS
+    dir.listFiles()?.forEach { existing ->
+        if (existing.isFile && existing.lastModified() < cutoff) {
+            existing.delete()
+        }
+    }
+    val safeName = source.name
+        .replace(Regex("""[\\/:*?"<>|\u0000-\u001F]"""), "_")
+        .trim()
+        .trimStart('.')
+        .take(128)
+        .ifBlank { "shared-file.bin" }
+    val target = File(dir, safeName)
+    if (target.canonicalFile.parentFile != dir.canonicalFile) {
+        throw java.io.IOException("Invalid share filename")
+    }
+    source.inputStream().buffered().use { input ->
+        target.outputStream().buffered().use { output ->
+            input.copyTo(output)
+        }
+    }
+    return target
+}
 
 fun shareText(context: Context, text: String, subject: String) {
     runCatching {
@@ -266,6 +297,12 @@ fun shareText(context: Context, text: String, subject: String) {
             // Avoid TransactionTooLargeException on long console logs by
             // sharing a temporary file via FileProvider instead of EXTRA_TEXT.
             val dir = File(context.cacheDir, "shared").apply { mkdirs() }
+            val cutoff = System.currentTimeMillis() - SHARED_CACHE_MAX_AGE_MS
+            dir.listFiles()?.forEach { existing ->
+                if (existing.isFile && existing.lastModified() < cutoff) {
+                    existing.delete()
+                }
+            }
             val file = File(dir, "rfidtools-log.txt")
             file.writeText(text)
             val uri = FileProvider.getUriForFile(
